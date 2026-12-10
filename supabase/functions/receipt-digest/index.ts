@@ -88,9 +88,9 @@ Deno.serve(async (req) => {
 
     // Possible duplicates: same photo, or same vendor and amount within 3 days, among the last 90 days
     const since = new Date(start.getTime() - 90 * 86400000).toISOString().slice(0, 10);
-    const { data: recent } = await sb.from("receipts").select("id, vendor, amount, purchase_date, photo_hash, status, created_at, person:profiles!receipts_user_id_fkey(full_name)").gte("purchase_date", since).neq("status", "duplicate");
+    const { data: recent } = await sb.from("receipts").select("id, vendor, amount, purchase_date, photo_hash, status, created_at, split_group, person:profiles!receipts_user_id_fkey(full_name)").gte("purchase_date", since).neq("status", "duplicate");
     // deno-lint-ignore no-explicit-any
-    const dupesOf = (r: any) => (recent || []).filter((o: any) => o.id !== r.id && !(r.cleared_matches || []).includes(o.id) && (
+    const dupesOf = (r: any) => (recent || []).filter((o: any) => o.id !== r.id && !(r.split_group && o.split_group === r.split_group) && !(r.cleared_matches || []).includes(o.id) && (
       (r.photo_hash && o.photo_hash === r.photo_hash) ||
       (Math.round(Number(o.amount) * 100) === Math.round(Number(r.amount) * 100) && sameVendor(o.vendor, r.vendor) &&
         Math.abs(Date.parse(o.purchase_date) - Date.parse(r.purchase_date)) <= 3 * 86400000)));
@@ -102,9 +102,12 @@ Deno.serve(async (req) => {
     const attachments: { filename: string; content: Uint8Array; contentType?: string }[] = [];
     let attachedBytes = 0;
     const notAttached = new Set<string>();
+    const sameFileAs = new Map<string, number>(); // parts of a split receipt share one photo: attach it once
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!r.photo_path) continue;
+      if (sameFileAs.has(r.photo_path)) continue;
+      sameFileAs.set(r.photo_path, i);
       const { data: file } = await sb.storage.from("receipts").download(r.photo_path);
       if (!file || attachedBytes + file.size > 20 * 1024 * 1024) { notAttached.add(r.id); continue; }
       attachedBytes += file.size;
@@ -126,13 +129,15 @@ Deno.serve(async (req) => {
         ["Date", usDate(r.purchase_date)],
         ["Amount", money(Number(r.amount))],
         ["Paid with", paidText(r) + (r.paid_with === "account" && r.due_date ? `, due ${usDate(r.due_date)}` : "")],
-        ["Customer", customer],
+        ["Customer", customer + (r.split_group ? ` (split receipt, total ${money(Number(r.split_total))})` : "")],
         ...(r.ref_number ? [[r.kind === "bill" ? "Invoice #" : "Receipt #", r.ref_number] as [string, string]] : []),
         ...(r.reimbursable ? [["Reimburse", who] as [string, string]] : []),
         ["Memo", `${r.notes || ""} (sent in by ${who})`],
+        ...(r.invoice_note ? [["For invoicing", r.invoice_note] as [string, string]] : []),
       ];
       const dups = dupesOf(r);
-      const file = !r.photo_path ? "No photo or file was added." : notAttached.has(r.id) ? "Too large to attach. Open it in the app." : `Attached: file ${String(i + 1).padStart(2, "0")}.`;
+      const fileNo = r.photo_path && sameFileAs.has(r.photo_path) ? sameFileAs.get(r.photo_path)! : i;
+      const file = !r.photo_path ? "No photo or file was added." : notAttached.has(rows[fileNo].id) ? "Too large to attach. Open it in the app." : `Attached: file ${String(fileNo + 1).padStart(2, "0")}.`;
       return `
   <tr><td style="padding:18px 28px 6px;border-top:1px solid #E2E2E2;">
     <p style="margin:0 0 4px;color:#F065A5;font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;">${String(i + 1).padStart(2, "0")} · ${r.kind === "bill" ? "Invoice" : "Receipt"}${r.reimbursable ? " · Reimbursable" : ""} · sent in by ${esc(who)}, ${esc(azTime(r.created_at))}</p>

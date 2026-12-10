@@ -260,3 +260,11 @@ details.history[open] > summary::before { transform: rotate(90deg); }
   body.bnav-locked { overflow: hidden; }
 }
 @media (min-width: 821px) { .bnav-sheet { display: none; } }
+
+/* Split a receipt between clients */
+.rc-split { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: var(--white); }
+.rc-split-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.rc-split-row { display: flex; gap: 10px; margin-top: 8px; }
+.rc-split-amt { display: flex; align-items: center; gap: 6px; flex: 1; }
+.rc-split-amt input { flex: 1; min-width: 0; }
+.rc-split-row select { flex: 1; min-width: 0; }

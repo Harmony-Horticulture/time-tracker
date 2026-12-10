@@ -15,6 +15,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Edits or deletes their own entries until they go into a QuickBooks file
 - Downloads their own time as a branded Excel file
 - **Receipts:** sends in every receipt or invoice with a photo, scan or PDF: vendor, total (or a return/credit), date of purchase (today unless changed), the card it was paid with (Stephanie's card, Kasey's card, another card, paid personally, or an invoice not paid yet), an optional **Reimbursable** box, the client (Billable or Estimated job) or **Field/Office Supplies**, and the reason for the purchase. Their name and the time are added automatically. Before saving it warns if it looks like one anyone already sent in. People can edit or delete their own until an admin has dealt with it
+- **Split between clients:** one receipt can be split across several clients, with an amount and Billable or Estimated job for each. The amounts must add up to the total. Each client's part is billed on its own, and marking one part complete in QuickBooks marks them all. An optional **Note for invoicing** travels with the receipt to the review queue, the reports and the morning email
 - **Mileage:** logs each work drive in three steps: the day, where they went (a client, with quick picks for clients they logged time for that day, or any place like a supply store) and the miles, with a **there and back** box that doubles them. It shows the miles and dollar amount before saving, and lists their trips by month as **Paid** or **Not paid yet**. Unpaid trips can be edited or deleted
 - Opens the report-building app from **Build a report** in the menu (set its address as `REPORT_BUILDER_URL` in `js/config.js`)
 - Opens the **SOPs** library from the menu: every SOP to read on screen or download as a PDF (it lives in the report-building app, same login)
@@ -63,6 +64,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/08_time_clock.sql` | Clock in and out: punches, and the per-person on/off switch |
 | `supabase/09_admin_time.sql` | An "Admin - Name" client for each person, and the Admin - Harmony / Admin - Client services |
 | `supabase/10_mileage.sql` | Mileage log: trips, the rate per mile, and paid trips locked |
+| `supabase/11_receipt_splits.sql` | Split receipts between clients, and the note for invoicing |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |
