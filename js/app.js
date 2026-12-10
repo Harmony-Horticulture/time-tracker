@@ -18,6 +18,7 @@
     review: null,
     check: null,
     listsTab: "clients",
+    rc: null, // receipts page
   };
 
   // ---------- small helpers ----------
@@ -209,6 +210,7 @@
     check: svg('<path d="M9 11l2.5 2.5L16 9"/><rect x="3.5" y="3.5" width="17" height="17" rx="2"/>'),
     people: svg('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7"/>'),
     lists: svg('<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>'),
+    receipts: svg('<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/>'),
     report: svg('<path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'),
     sops: svg('<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10a2 2 0 0 1 2 2v14a1.5 1.5 0 0 0-1.5-1.5h-5A1.5 1.5 0 0 1 4 17z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H14a2 2 0 0 0-2 2v14a1.5 1.5 0 0 1 1.5-1.5h5a1.5 1.5 0 0 0 1.5-1.5z"/>'),
   };
@@ -222,6 +224,7 @@
     const items = [
       { id: "log", label: "Log time" },
       { id: "mytime", label: "My time" },
+      { id: "receipts", label: "Receipts" },
     ];
     if (isAdmin()) items.push({ id: "review", label: "Time reports", admin: true }, { id: "check", label: "Consultant check", admin: true }, { id: "people", label: "People", admin: true }, { id: "lists", label: "Lists", admin: true });
     return items;
@@ -238,7 +241,7 @@
     if (!shownAdmin) side += reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`);
     $("#sideNav").innerHTML = side;
     const bottom = items.map((i) => `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${esc(i.label)}</button>`);
-    bottom.splice(2, 0, reportLink("nav-link", "Report"), sopsLink("nav-link", "SOPs"));
+    bottom.splice(3, 0, reportLink("nav-link", "Report"), sopsLink("nav-link", "SOPs"));
     $("#bottomNav").innerHTML = bottom.join("");
     $$("[data-view]").forEach((b) => (b.onclick = () => go(b.dataset.view)));
   }
@@ -247,7 +250,7 @@
     state.view = view;
     $$(".view").forEach((v) => v.classList.toggle("hidden", v.id !== "view-" + view));
     renderNav();
-    ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists })[view]();
+    ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists, receipts: renderReceipts })[view]();
     window.scrollTo(0, 0);
   }
 
@@ -1455,17 +1458,704 @@
   }
 
   // =====================================================================
+  // Receipts and bills: send one in (everyone), review queue, reports and
+  // email settings (admins). Nothing here goes to QuickBooks: admins key it
+  // in themselves and mark it "Entered in QuickBooks".
+  // =====================================================================
+  const RC_TYPES = [
+    ["billable", "Billable", "Goes on the client's invoice"],
+    ["estimated", "Estimated job", "Fixed-price job, like an inclusive bed or rose bid"],
+    ["overhead", "Overhead", "Not for one client: fuel, water, supplies, dues"],
+  ];
+  const rcTypeLabel = (t) => (RC_TYPES.find((x) => x[0] === t) || [t, t])[1];
+  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Bill to pay" };
+  const RC_STATUS = { to_review: ["To review", "pending"], entered: ["Entered in QuickBooks", "approved"], duplicate: ["Set aside: duplicate", "sent"] };
+  const rcStatusBadge = (r) => { const [l, c] = RC_STATUS[r.status] || [r.status, "sent"]; return `<span class="badge ${c}">${esc(l)}</span>`; };
+  const signedMoney = (n) => (n < 0 ? "−" : "") + money(Math.abs(n));
+  const shortDate = (s) => (s ? niceDate(s, { month: "short", day: "numeric" }) : "");
+  const LAST_CARD_KEY = "hh_last_card";
+  const lastCard = () => { try { return localStorage.getItem(LAST_CARD_KEY) || ""; } catch (e) { return ""; } };
+
+  function blankReceipt() {
+    return {
+      id: null, kind: "receipt", vendor: "", amount: "", isReturn: false, purchase_date: today(), due_date: "", paid_with: "card", card_last4: lastCard(),
+      ref_number: "", cost_type: "", client_id: null, property: "", notes: "", file: null, previewUrl: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
+    };
+  }
+
+  async function renderReceipts() {
+    const el = $("#view-receipts");
+    if (!state.rc) state.rc = { tab: isAdmin() ? "queue" : "send", form: null, queue: { status: "to_review", type: "", userId: "", clientId: "", from: "", to: "", dupsOnly: false }, all: null };
+    const rc = state.rc;
+    const tabs = [["send", rc.form && rc.form.id ? "Edit receipt" : "Send one in"], ["mine", "My receipts"]];
+    if (isAdmin()) tabs.push(["queue", "Review queue"], ["reports", "Reports"], ["settings", "Email settings"]);
+    if (!tabs.some((t) => t[0] === rc.tab)) rc.tab = "send";
+    el.innerHTML = `
+      <div class="page-head"><div><p class="eyebrow">${isAdmin() ? "Receipts and vendor bills · nothing goes to QuickBooks from here" : "Every receipt in within 24 hours"}</p><h1>Receipts</h1></div></div>
+      <div class="tabs">${tabs.map(([id, label]) => `<button type="button" data-rctab="${id}" class="${rc.tab === id ? "active" : ""}">${esc(label)}</button>`).join("")}</div>
+      <div id="rcBody"></div>`;
+    $$("[data-rctab]", el).forEach((b) => (b.onclick = () => { rc.tab = b.dataset.rctab; renderReceipts(); }));
+    const body = $("#rcBody");
+    if (rc.tab === "send") return renderReceiptForm(body);
+    if (rc.tab === "mine") return renderMyReceipts(body);
+    if (rc.tab === "queue") return renderReceiptQueue(body);
+    if (rc.tab === "reports") return renderReceiptReports(body);
+    if (rc.tab === "settings") return renderReceiptSettings(body);
+  }
+
+  // ---------- send one in ----------
+  function renderReceiptForm(body) {
+    const rc = state.rc;
+    if (!rc.form) rc.form = blankReceipt();
+    const f = rc.form;
+    const isBill = f.kind === "bill";
+    const client = clientById(f.client_id);
+    const hasMic = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+    const fileLabel = f.file ? f.file.name : f.photo_name || (f.photo_path ? "Photo added" : "");
+    const isPdf = (f.file ? f.file.type : f.photo_type) === "application/pdf";
+    body.innerHTML = `
+      <div class="card">
+        ${f.id ? `<p class="small muted" style="margin-top:0">Editing a receipt you sent in. Saving won't email the office again.</p>` : `<p class="small muted" style="margin-top:0">Send in every receipt and vendor bill here, billable or not. Take a photo of the whole receipt, flat and in good light, or add the PDF the vendor emailed.</p>`}
+        <div class="tabs" role="radiogroup" aria-label="Receipt or bill">
+          <button type="button" data-kind="receipt" class="${!isBill ? "active" : ""}" role="radio" aria-checked="${!isBill}">Receipt</button>
+          <button type="button" data-kind="bill" class="${isBill ? "active" : ""}" role="radio" aria-checked="${isBill}">Vendor bill</button>
+        </div>
+        <div class="field"><label for="rcFile">Photo or PDF</label>
+          <input type="file" id="rcFile" accept="image/*,application/pdf">
+          <div id="rcPreview" class="rc-preview">${f.previewUrl && !isPdf ? `<img src="${esc(f.previewUrl)}" alt="Receipt photo">` : ""}${fileLabel ? `<span class="small muted">${esc(fileLabel)}${f.id && !f.file ? " (choose a new file to replace it)" : ""}</span>` : `<span class="small muted">No photo yet. If you don't have the receipt, send the details now and add it when you do.</span>`}</div>
+        </div>
+        <div class="grid2">
+          <div class="field"><label for="rcVendor">Vendor <span class="req">*</span></label>
+            <input id="rcVendor" list="rcVendorList" value="${esc(f.vendor)}" placeholder="Home Depot, Armstrong…" autocomplete="off">
+            <datalist id="rcVendorList"></datalist></div>
+          <div class="field"><label for="rcAmount">${isBill ? "Bill total" : "Total"} ($) <span class="req">*</span></label>
+            <input id="rcAmount" type="number" step="0.01" min="0" inputmode="decimal" value="${esc(f.amount)}" placeholder="0.00">
+            <label class="check small" style="margin-top:6px"><input type="checkbox" id="rcReturn" ${f.isReturn ? "checked" : ""}> This is a return or credit</label></div>
+        </div>
+        <div class="grid2">
+          <div class="field"><label for="rcDate">${isBill ? "Bill date" : "Date of purchase"} <span class="req">*</span></label><input id="rcDate" type="date" value="${esc(f.purchase_date)}"></div>
+          ${isBill ? `<div class="field"><label for="rcDue">Due date</label><input id="rcDue" type="date" value="${esc(f.due_date || "")}"></div>` :
+            `<div class="field"><label for="rcRef">Receipt or order number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="Optional"></div>`}
+        </div>
+        <div class="grid2">
+          <div class="field"><label for="rcPaid">Paid with</label>
+            <select id="rcPaid">${Object.entries(RC_PAID).filter(([k]) => isBill || k !== "account").map(([k, l]) => `<option value="${k}" ${f.paid_with === k ? "selected" : ""}>${esc(k === "personal" ? "Paid personally (reimburse me)" : k === "account" ? "Not paid yet (bill to pay)" : l)}</option>`).join("")}</select></div>
+          ${f.paid_with === "card" ? `<div class="field"><label for="rcCard">Card, last 4 digits</label><input id="rcCard" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${esc(f.card_last4 || "")}" placeholder="1356"></div>` :
+            isBill ? `<div class="field"><label for="rcRef">Invoice number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="From the bill"></div>` : "<div></div>"}
+        </div>
+        ${isBill && f.paid_with === "card" ? `<div class="field"><label for="rcRef">Invoice number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="From the bill"></div>` : ""}
+        <div class="field"><label>Type <span class="req">*</span></label>
+          <div class="rc-types" role="radiogroup">${RC_TYPES.map(([v, l, h]) => `<label class="rc-type ${f.cost_type === v ? "active" : ""}"><input type="radio" name="rcType" value="${v}" ${f.cost_type === v ? "checked" : ""}><strong>${esc(l)}</strong><span class="small muted">${esc(h)}</span></label>`).join("")}</div>
+        </div>
+        ${f.cost_type === "overhead" ? "" : `
+        <div class="grid2">
+          <div class="field"><label for="rcClient">Client <span class="req">*</span></label>
+            <input id="rcClient" list="rcClientList" value="${esc(client ? client.name : "")}" placeholder="Start typing the client's name" autocomplete="off">
+            <datalist id="rcClientList">${state.lists.clients.filter((c) => c.active).map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
+          <div class="field"><label for="rcProperty">Property</label>
+            <input id="rcProperty" list="rcPropList" value="${esc(f.property || "")}" placeholder="Optional">
+            <datalist id="rcPropList">${(client ? client.properties || [] : []).map((p) => `<option value="${esc(p)}">`).join("")}</datalist></div>
+        </div>`}
+        <div class="field"><label for="rcNotes">What it was for</label>
+          <div class="with-mic">
+            <textarea id="rcNotes" maxlength="500" placeholder="Mulch and stakes for the front beds">${esc(f.notes)}</textarea>
+            ${hasMic ? `<button type="button" class="mic" id="rcMic" title="Dictate" aria-label="Dictate">🎤</button>` : ""}
+          </div></div>
+        <div id="rcErr" class="error-text" style="margin-bottom:10px"></div>
+        <div class="btn-row">
+          <button type="button" id="rcSave">${f.id ? "Save changes" : "Send in"}</button>
+          <button type="button" class="secondary" id="rcClear">${f.id ? "Cancel" : "Clear"}</button>
+        </div>
+      </div>`;
+
+    // Vendors already used, newest first, for quick picking
+    S.listReceipts({ userId: isAdmin() ? "" : state.me.id }).then((rows) => {
+      const seen = new Set();
+      const names = [];
+      rows.forEach((r) => { const k = r.vendor.toLowerCase(); if (!seen.has(k)) { seen.add(k); names.push(r.vendor); } });
+      const dl = $("#rcVendorList");
+      if (dl) dl.innerHTML = names.slice(0, 60).map((n) => `<option value="${esc(n)}">`).join("");
+    }).catch(() => {});
+
+    const redraw = () => { readReceiptForm(); renderReceiptForm(body); };
+    $$("[data-kind]", body).forEach((b) => (b.onclick = () => {
+      readReceiptForm();
+      f.kind = b.dataset.kind;
+      if (f.kind === "bill" && f.paid_with === "card" && !f.id) f.paid_with = "account";
+      if (f.kind === "receipt" && f.paid_with === "account") f.paid_with = "card";
+      renderReceiptForm(body);
+    }));
+    $("#rcPaid").onchange = redraw;
+    $$('input[name="rcType"]', body).forEach((r) => (r.onchange = redraw));
+    const cl = $("#rcClient");
+    if (cl) cl.onchange = () => {
+      const v = cl.value.trim().toLowerCase();
+      const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
+      readReceiptForm();
+      if (c && c.properties && c.properties.length === 1 && !f.property) f.property = c.properties[0];
+      if (c) renderReceiptForm(body);
+    };
+    $("#rcFile").onchange = (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (file.size > 15 * 1024 * 1024) { toast("That file is over 15 MB. Take a new photo or send a smaller PDF.", true); return; }
+      readReceiptForm();
+      if (f.previewUrl && f.previewUrl.startsWith("blob:")) URL.revokeObjectURL(f.previewUrl);
+      f.file = file;
+      f.previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
+      renderReceiptForm(body);
+    };
+    if (hasMic) setupDictation($("#rcMic"), $("#rcNotes"));
+    $("#rcSave").onclick = saveReceiptForm;
+    $("#rcClear").onclick = () => {
+      const wasEditing = !!f.id;
+      rc.form = blankReceipt();
+      if (wasEditing) { rc.tab = rc.returnTab || "mine"; }
+      renderReceipts();
+    };
+    if (f.id && f.photo_path && !f.file && !f.previewUrl && f.photo_type !== "application/pdf") {
+      S.receiptFileUrl(f.photo_path).then((u) => { if (u && state.rc.form === f) { f.previewUrl = u; const p = $("#rcPreview"); if (p) p.insertAdjacentHTML("afterbegin", `<img src="${esc(u)}" alt="Receipt photo">`); } }).catch(() => {});
+    }
+  }
+
+  function readReceiptForm() {
+    const f = state.rc && state.rc.form;
+    if (!f || !$("#rcVendor")) return;
+    f.vendor = $("#rcVendor").value;
+    f.amount = $("#rcAmount").value;
+    f.isReturn = $("#rcReturn").checked;
+    f.purchase_date = $("#rcDate").value;
+    if ($("#rcDue")) f.due_date = $("#rcDue").value;
+    if ($("#rcRef")) f.ref_number = $("#rcRef").value;
+    f.paid_with = $("#rcPaid").value;
+    if ($("#rcCard")) f.card_last4 = $("#rcCard").value.trim();
+    const t = $('input[name="rcType"]:checked');
+    f.cost_type = t ? t.value : "";
+    if ($("#rcClient")) {
+      const v = $("#rcClient").value.trim().toLowerCase();
+      const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
+      f.client_id = c ? c.id : null;
+      f.clientTyped = $("#rcClient").value.trim();
+      f.property = $("#rcProperty").value;
+    }
+    f.notes = $("#rcNotes").value;
+  }
+
+  // Fingerprint of the file, so the same photo sent twice is caught
+  async function fileHash(file) {
+    try {
+      if (!(window.crypto && crypto.subtle)) return null;
+      const buf = await file.arrayBuffer();
+      const h = await crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(h)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    } catch (e) { return null; }
+  }
+  // Phone photos are shrunk to 2000 pixels so they upload quickly on weak signal and stay readable
+  async function shrinkPhoto(file) {
+    if (!/^image\/(jpeg|png|webp)$/.test(file.type) || file.size < 700000) return file;
+    try {
+      const url = URL.createObjectURL(file);
+      const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+      const scale = Math.min(1, 2000 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.85));
+      if (!blob || blob.size >= file.size) return file;
+      return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+    } catch (e) { return file; }
+  }
+  const matchLine = (m) => `${m.other.vendor} ${signedMoney(Number(m.other.amount))} on ${shortDate(m.other.purchase_date)}${m.other.sent_by || m.other.person_name ? `, sent in by ${m.other.sent_by || m.other.person_name}` : ""} (${m.reason.toLowerCase()})`;
+
+  async function saveReceiptForm() {
+    readReceiptForm();
+    const f = state.rc.form;
+    const err = $("#rcErr");
+    err.textContent = "";
+    const problems = [];
+    if (!f.vendor.trim()) problems.push("Add the vendor.");
+    if (!(Number(f.amount) > 0)) problems.push("Add the total.");
+    if (!f.purchase_date) problems.push("Pick the date.");
+    if (!f.cost_type) problems.push("Choose Billable, Estimated job or Overhead.");
+    if (f.cost_type && f.cost_type !== "overhead" && !f.client_id) problems.push(f.clientTyped ? `No client called "${f.clientTyped}". Pick one from the list.` : "Choose the client.");
+    if (f.paid_with === "card" && f.card_last4 && !/^\d{4}$/.test(f.card_last4)) problems.push("Card: use the last 4 digits.");
+    if (problems.length) { err.textContent = problems.join(" "); return; }
+    const days = (parseISO(today()) - parseISO(f.purchase_date)) / 86400000;
+    if (days < 0 && !(await confirmBox("Future date?", `This is dated ${niceDate(f.purchase_date)}, which is in the future. Send it anyway?`, "Send anyway"))) return;
+
+    const btn = $("#rcSave");
+    btn.disabled = true;
+    try {
+      const amount = (f.isReturn ? -1 : 1) * Math.abs(Number(f.amount));
+      const hash = f.file ? await fileHash(f.file) : f.photo_hash;
+      const row = {
+        id: f.id || undefined, kind: f.kind, vendor: f.vendor.trim(), amount, purchase_date: f.purchase_date, due_date: f.kind === "bill" ? f.due_date || null : null,
+        paid_with: f.paid_with, card_last4: f.paid_with === "card" ? f.card_last4 || null : null, ref_number: (f.ref_number || "").trim() || null,
+        cost_type: f.cost_type, client_id: f.cost_type === "overhead" ? null : f.client_id, property: f.cost_type === "overhead" ? null : (f.property || "").trim() || null,
+        notes: (f.notes || "").trim() || null, photo_hash: hash || null,
+      };
+      // Has this already been sent in? (by anyone)
+      let matches = [];
+      try {
+        const cands = await S.receiptCandidates({ amount, purchase_date: f.purchase_date, ref_number: row.ref_number, photo_hash: hash, excludeId: f.id });
+        matches = window.ReceiptMatch.matchesFor({ ...row, id: f.id || "new" }, cands);
+      } catch (e) { console.warn("Duplicate check skipped", e); }
+      if (matches.length) {
+        const ok = await new Promise((resolve) => modal(`
+          <h2>Already sent in?</h2>
+          <p>This looks like ${matches.length === 1 ? "a receipt" : "receipts"} already in the app:</p>
+          <ul>${matches.slice(0, 5).map((m) => `<li>${esc(matchLine(m))}</li>`).join("")}</ul>
+          <p class="small muted">If it's a different purchase, send it anyway and the office will check. If it's the same one, there's nothing more to do.</p>
+          <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-no>Don't send</button><button data-yes>Send anyway</button></div>`,
+        (m, close) => { $("[data-yes]", m).onclick = () => { close(); resolve(true); }; $("[data-no]", m).onclick = () => { close(); resolve(false); }; }));
+        if (!ok) { btn.disabled = false; return; }
+      }
+      if (f.file) {
+        const upload = await shrinkPhoto(f.file);
+        btn.textContent = "Uploading…";
+        row.photo_path = await S.uploadReceiptFile(upload);
+        row.photo_name = f.file.name;
+        row.photo_type = upload.type || f.file.type || null;
+      }
+      const wasEditing = !!f.id;
+      const id = await S.saveReceipt(row, isAdmin());
+      if (wasEditing && f.file && f.photo_path && f.photo_path !== row.photo_path) { /* old file is kept for the record */ }
+      try { if (row.card_last4) localStorage.setItem(LAST_CARD_KEY, row.card_last4); } catch (e) { /* ignore */ }
+      if (f.previewUrl && f.previewUrl.startsWith("blob:")) URL.revokeObjectURL(f.previewUrl);
+      state.rc.form = blankReceipt();
+      state.rc.all = null;
+      if (wasEditing) { toast("Changes saved."); state.rc.tab = state.rc.returnTab || "mine"; renderReceipts(); return; }
+      renderReceipts();
+      try {
+        const res = await S.notifyReceipt(id, matches.map(matchLine));
+        toast(res && res.sent ? "Sent in. The office has been emailed." : "Sent in.");
+      } catch (e) {
+        toast(`Sent in and saved. The email to the office didn't go out: ${S.friendlyError(e)}`, true);
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = f.id ? "Save changes" : "Send in";
+      err.textContent = S.friendlyError(e);
+    }
+  }
+
+  function editReceipt(r, returnTab) {
+    state.rc.form = {
+      ...blankReceipt(), id: r.id, kind: r.kind, vendor: r.vendor, amount: Math.abs(r.amount).toFixed(2), isReturn: r.amount < 0,
+      purchase_date: r.purchase_date, due_date: r.due_date || "", paid_with: r.paid_with, card_last4: r.card_last4 || "", ref_number: r.ref_number || "",
+      cost_type: r.cost_type, client_id: r.client_id, property: r.property || "", notes: r.notes || "",
+      photo_path: r.photo_path, photo_name: r.photo_name, photo_type: r.photo_type, photo_hash: r.photo_hash,
+    };
+    state.rc.tab = "send";
+    state.rc.returnTab = returnTab;
+    renderReceipts();
+  }
+
+  function receiptLine(r, opts = {}) {
+    const flags = opts.flags || [];
+    return `<div class="entry">
+      <div style="min-width:0">
+        <div class="title">${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Bill</span>' : ""} ${rcStatusBadge(r)}${flags.length ? ' <span class="badge oneoff">Possible duplicate</span>' : ""}</div>
+        <div class="desc">${esc(r.cost_type === "overhead" ? "Overhead" : r.client_name)} · ${esc(rcTypeLabel(r.cost_type))}${r.notes ? ` · ${esc(r.notes)}` : ""}</div>
+        <div class="meta">${[shortDate(r.purchase_date), RC_PAID[r.paid_with] + (r.card_last4 ? " " + r.card_last4 : ""), r.ref_number ? "#" + r.ref_number : "", opts.showPerson ? r.person_name : "", r.photo_path ? "" : "No photo"].filter(Boolean).map(esc).join(" · ")}</div>
+        ${opts.actions ? `<div class="btn-row" style="margin-top:6px">${r.photo_path ? `<button type="button" class="ghost small" data-rview="${esc(r.id)}">View photo</button>` : ""}${r.status === "to_review" || isAdmin() ? `<button type="button" class="secondary small" data-redit="${esc(r.id)}">Edit</button><button type="button" class="danger small" data-rdel="${esc(r.id)}">Delete</button>` : `<span class="small muted">Already handled by the office. Ask an admin if it needs changing.</span>`}</div>` : ""}
+      </div>
+      <div class="hrs">${signedMoney(r.amount)}</div>
+    </div>`;
+  }
+
+  async function openReceiptFile(r) {
+    try {
+      const url = await S.receiptFileUrl(r.photo_path);
+      if (!url) return toast("The photo isn't available (demo mode keeps only small photos).", true);
+      if (r.photo_type === "application/pdf" || /\.pdf$/i.test(r.photo_path)) { window.open(url, "_blank", "noopener"); return; }
+      modal(`<h2>${esc(r.vendor)} · ${esc(signedMoney(r.amount))}</h2><img src="${esc(url)}" alt="Receipt" style="width:100%;border-radius:8px"><div class="btn-row" style="justify-content:flex-end;margin-top:12px"><a class="btn secondary" href="${esc(url)}" target="_blank" rel="noopener">Open full size</a><button data-close>Close</button></div>`,
+        (m, close) => { $("[data-close]", m).onclick = close; });
+    } catch (e) { fail(e); }
+  }
+
+  async function renderMyReceipts(body) {
+    body.innerHTML = `<div class="card"><h2>Sent in by me</h2><div id="rcMine" class="muted">Loading…</div></div>`;
+    let rows = [];
+    try { rows = await S.listReceipts({ userId: state.me.id }); } catch (e) { $("#rcMine").textContent = S.friendlyError(e); return; }
+    const box = $("#rcMine");
+    if (!box) return;
+    box.classList.remove("muted");
+    box.innerHTML = rows.length ? rows.map((r) => receiptLine(r, { actions: true })).join("") : `<p class="muted">Nothing sent in yet.</p>`;
+    wireReceiptButtons(box, rows, "mine");
+  }
+  function wireReceiptButtons(root, rows, returnTab) {
+    const find = (id) => rows.find((r) => r.id === id);
+    $$("[data-rview]", root).forEach((b) => (b.onclick = () => openReceiptFile(find(b.dataset.rview))));
+    $$("[data-redit]", root).forEach((b) => (b.onclick = () => editReceipt(find(b.dataset.redit), returnTab)));
+    $$("[data-rdel]", root).forEach((b) => (b.onclick = async () => {
+      const r = find(b.dataset.rdel);
+      if (!(await confirmBox("Delete receipt?", `${r.vendor} ${signedMoney(r.amount)} on ${niceDate(r.purchase_date)}. This can't be undone.`, "Delete"))) return;
+      try { await S.deleteReceipt(r); state.rc.all = null; toast("Deleted."); renderReceipts(); } catch (e) { fail(e); }
+    }));
+  }
+
+  // ---------- admin: review queue ----------
+  // Every receipt plus the time entries around them, with likely duplicates worked out
+  async function loadReceiptData() {
+    const all = await S.listReceipts({});
+    let entries = [];
+    if (all.length) {
+      const dates = all.map((r) => r.purchase_date).sort();
+      try { entries = await S.listEntries({ from: addDays(dates[0], -1), to: addDays(dates[dates.length - 1], 1) }); } catch (e) { entries = []; }
+    }
+    const dups = window.ReceiptMatch.findDuplicates(all);
+    const overlaps = window.ReceiptMatch.materialOverlaps(all, entries);
+    state.rc.all = { all, dups, overlaps };
+    return state.rc.all;
+  }
+
+  async function renderReceiptQueue(body) {
+    const q = state.rc.queue;
+    const client = clientById(q.clientId);
+    body.innerHTML = `
+      <div class="card">
+        <div class="grid4">
+          <div class="field"><label for="rqStatus">Status</label>
+            <select id="rqStatus">${[["to_review", "To review"], ["entered", "Entered in QuickBooks"], ["duplicate", "Set aside as duplicates"], ["", "All"]].map(([v, l]) => `<option value="${v}" ${q.status === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+          <div class="field"><label for="rqType">Type</label>
+            <select id="rqType"><option value="">All types</option>${RC_TYPES.map(([v, l]) => `<option value="${v}" ${q.type === v ? "selected" : ""}>${l}</option>`).join("")}<option value="bills" ${q.type === "bills" ? "selected" : ""}>Vendor bills only</option><option value="unbilled" ${q.type === "unbilled" ? "selected" : ""}>Billable, not billed yet</option></select></div>
+          <div class="field"><label for="rqPerson">Sent in by</label>
+            <select id="rqPerson"><option value="">Everyone</option>${state.profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === q.userId ? "selected" : ""}>${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
+          <div class="field"><label for="rqClient">Client</label>
+            <input id="rqClient" list="rqClientList" placeholder="All clients" value="${esc(client ? client.name : "")}">
+            <datalist id="rqClientList">${state.lists.clients.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
+        </div>
+        <div class="grid4">
+          <div class="field"><label for="rqFrom">From</label><input type="date" id="rqFrom" value="${esc(q.from)}"></div>
+          <div class="field"><label for="rqTo">To</label><input type="date" id="rqTo" value="${esc(q.to)}"></div>
+          <div class="field" style="align-self:end"><label class="check"><input type="checkbox" id="rqDups" ${q.dupsOnly ? "checked" : ""}> Only possible duplicates</label></div>
+        </div>
+      </div>
+      <div class="stat-row" id="rqStats"></div>
+      <div class="card">
+        <div class="btn-row" style="margin-bottom:12px">
+          <button type="button" id="rqEntered">Mark entered in QuickBooks</button>
+          <button type="button" class="secondary" id="rqBilled">Mark billed to client</button>
+          <span style="flex:1"></span>
+          <button type="button" class="secondary" id="rqDownload">Download this list</button>
+        </div>
+        <div class="table-wrap" id="rqTable"><p class="muted">Loading…</p></div>
+      </div>`;
+    const reload = () => renderReceiptQueue(body);
+    $("#rqStatus").onchange = (e) => { q.status = e.target.value; reload(); };
+    $("#rqType").onchange = (e) => { q.type = e.target.value; reload(); };
+    $("#rqPerson").onchange = (e) => { q.userId = e.target.value; reload(); };
+    $("#rqFrom").onchange = (e) => { q.from = e.target.value; reload(); };
+    $("#rqTo").onchange = (e) => { q.to = e.target.value; reload(); };
+    $("#rqDups").onchange = (e) => { q.dupsOnly = e.target.checked; reload(); };
+    $("#rqClient").onchange = (e) => {
+      const v = e.target.value.trim().toLowerCase();
+      const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
+      if (v && !c) { toast("No client found with that name.", true); return; }
+      q.clientId = c ? c.id : ""; reload();
+    };
+
+    let data;
+    try { data = state.rc.all || (await loadReceiptData()); } catch (e) { $("#rqTable").textContent = S.friendlyError(e); return; }
+    if (state.view !== "receipts" || state.rc.tab !== "queue") return;
+    const { all, dups, overlaps } = data;
+    const flagsOf = (r) => dups.byId[r.id] || [];
+    let rows = all.filter((r) =>
+      (!q.status || r.status === q.status) &&
+      (!q.type || (q.type === "bills" ? r.kind === "bill" : q.type === "unbilled" ? r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate" : r.cost_type === q.type)) &&
+      (!q.userId || r.user_id === q.userId) &&
+      (!q.clientId || r.client_id === Number(q.clientId)) &&
+      (!q.from || r.purchase_date >= q.from) && (!q.to || r.purchase_date <= q.to) &&
+      (!q.dupsOnly || flagsOf(r).length));
+    state.rc.shown = rows;
+
+    const live = all.filter((r) => r.status !== "duplicate");
+    const toReview = live.filter((r) => r.status === "to_review");
+    const unbilled = live.filter((r) => r.cost_type === "billable" && !r.billed_at);
+    const sum = (l) => l.reduce((s, r) => s + r.amount, 0);
+    $("#rqStats").innerHTML = `
+      <div class="stat"><div class="label">To review</div><div class="num">${toReview.length}</div><div class="small muted">${money(sum(toReview))}</div></div>
+      <div class="stat" style="border-left-color:${dups.pairs.length ? "var(--pink)" : "var(--leaf)"}"><div class="label">Possible duplicates</div><div class="num">${dups.pairs.length}</div><div class="small muted">pairs to check</div></div>
+      <div class="stat"><div class="label">Billable, not billed yet</div><div class="num">${money(sum(unbilled))}</div><div class="small muted">${unbilled.length} receipts</div></div>
+      <div class="stat"><div class="label">Showing</div><div class="num">${rows.length}</div><div class="small muted">${money(sum(rows))}</div></div>`;
+
+    $("#rqTable").innerHTML = rows.length ? `
+      <table>
+        <thead><tr><th><input type="checkbox" id="rqAll" aria-label="Select all"></th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>Client</th><th>Type</th><th>Paid with</th><th>Sent in by</th><th>Check</th><th>Status</th><th></th></tr></thead>
+        <tbody>${rows.map((r) => {
+          const fl = flagsOf(r), ov = overlaps[r.id];
+          return `<tr>
+          <td><input type="checkbox" class="rqSel" value="${esc(r.id)}" aria-label="Select receipt"></td>
+          <td style="white-space:nowrap">${esc(shortDate(r.purchase_date))}</td>
+          <td>${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Bill</span>' : ""}${r.ref_number ? `<div class="small muted">#${esc(r.ref_number)}</div>` : ""}</td>
+          <td class="num" style="white-space:nowrap">${esc(signedMoney(r.amount))}</td>
+          <td>${r.cost_type === "overhead" ? '<span class="muted">Overhead</span>' : esc(r.client_name)}${r.property && r.property !== r.client_name ? `<div class="small muted">${esc(r.property)}</div>` : ""}</td>
+          <td>${esc(rcTypeLabel(r.cost_type))}${r.billed_at ? `<div class="small muted">Billed ${esc(shortDate(r.billed_at))}</div>` : ""}</td>
+          <td class="small">${esc(RC_PAID[r.paid_with])}${r.card_last4 ? " " + esc(r.card_last4) : ""}</td>
+          <td>${esc(r.person_name)}</td>
+          <td>${fl.length ? `<span class="badge oneoff" title="${esc(fl.map((m) => m.reason).join("; "))}">Possible duplicate</span>` : ""}${ov ? ` <span class="badge new" title="Materials also logged on a time entry">Materials logged too</span>` : ""}${r.photo_path ? "" : ' <span class="badge sent">No photo</span>'}</td>
+          <td>${rcStatusBadge(r)}${r.qb_entered_at ? `<div class="small muted">${esc(shortDate(r.qb_entered_at))}</div>` : ""}</td>
+          <td><button type="button" class="ghost small" data-open="${esc(r.id)}">Open</button></td>
+        </tr>`; }).join("")}</tbody>
+      </table>` : `<p class="muted">${q.status === "to_review" && !q.type && !q.userId && !q.clientId && !q.dupsOnly ? "Nothing to review. You're all caught up." : "No receipts match these filters."}</p>`;
+
+    const selected = () => $$(".rqSel:checked").map((c) => c.value);
+    const allBox = $("#rqAll");
+    if (allBox) allBox.onchange = () => $$(".rqSel").forEach((c) => (c.checked = allBox.checked));
+    $$("[data-open]", $("#rqTable")).forEach((b) => (b.onclick = () => receiptDetail(all.find((r) => r.id === b.dataset.open))));
+    $("#rqEntered").onclick = () => {
+      const ids = selected();
+      if (!ids.length) return toast("Tick the receipts you've entered in QuickBooks first.");
+      const already = all.filter((r) => ids.includes(r.id) && r.status === "entered");
+      const flagged = all.filter((r) => ids.includes(r.id) && flagsOf(r).length && r.status === "to_review");
+      markEnteredModal(ids.filter((id) => !already.some((r) => r.id === id)), already.length, flagged.length);
+    };
+    $("#rqBilled").onclick = async () => {
+      const ids = selected();
+      const pick = all.filter((r) => ids.includes(r.id) && r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate");
+      if (!pick.length) return toast("Tick billable receipts that aren't billed yet.");
+      if (!(await confirmBox("Mark billed?", `${pick.length} billable ${pick.length === 1 ? "receipt" : "receipts"} (${money(sum(pick))}) will be marked as billed to the client today, so ${pick.length === 1 ? "it drops" : "they drop"} off the unbilled report.`, "Mark billed"))) return;
+      try { await S.updateReceipts(pick.map((r) => r.id), { billed_at: today() }); state.rc.all = null; toast("Marked billed."); reload(); } catch (e) { fail(e); }
+    };
+    $("#rqDownload").onclick = () => Exports.exportReceipts(rows, { title: "Receipts", subtitle: receiptFilterText(), filename: `Harmony Horticulture Receipts ${today()}.xlsx`, flags: dups.byId, overlaps }).catch(fail);
+  }
+  function receiptFilterText() {
+    const q = state.rc.queue;
+    const c = clientById(q.clientId);
+    return [q.status ? RC_STATUS[q.status][0] : "All", q.type ? (q.type === "bills" ? "Vendor bills" : q.type === "unbilled" ? "Billable, not billed yet" : rcTypeLabel(q.type)) : "", c ? c.name : "", q.from || q.to ? `${q.from || "start"} to ${q.to || "today"}` : ""].filter(Boolean).join(" · ");
+  }
+
+  function markEnteredModal(ids, alreadyCount, flaggedCount) {
+    if (!ids.length) return toast("Those are already marked as entered in QuickBooks.");
+    modal(`
+      <h2>Entered in QuickBooks</h2>
+      <p class="small muted">Marks ${ids.length} ${ids.length === 1 ? "receipt" : "receipts"} as keyed into QuickBooks, so nobody enters ${ids.length === 1 ? "it" : "them"} again. The app doesn't send anything to QuickBooks.</p>
+      ${alreadyCount ? `<p class="small">${alreadyCount} of the ones you ticked ${alreadyCount === 1 ? "is" : "are"} already marked and will be left as they are.</p>` : ""}
+      ${flaggedCount ? `<p class="small" style="color:#A3125A"><strong>${flaggedCount} ${flaggedCount === 1 ? "is" : "are"} flagged as a possible duplicate.</strong> Open ${flaggedCount === 1 ? "it" : "them"} first to check, unless you've already looked.</p>` : ""}
+      <div class="field"><label for="meDate">Date entered</label><input type="date" id="meDate" value="${today()}"></div>
+      <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Mark entered</button></div>`,
+    (m, close) => {
+      $("[data-close]", m).onclick = close;
+      $("[data-go]", m).onclick = async () => {
+        try {
+          await S.updateReceipts(ids, { status: "entered", qb_entered_at: $("#meDate", m).value || today() });
+          close(); state.rc.all = null; toast(`${ids.length} marked as entered in QuickBooks.`); renderReceipts();
+        } catch (e) { fail(e); }
+      };
+    });
+  }
+
+  async function receiptDetail(r) {
+    if (!r) return;
+    const data = state.rc.all || (await loadReceiptData());
+    const flags = (data.dups.byId[r.id] || []);
+    const ov = data.overlaps[r.id] || [];
+    const client = clientById(r.client_id);
+    modal(`
+      <div class="rc-detail${r.photo_path ? "" : " no-photo"}">
+        <div class="rc-photo" id="rdPhoto">${r.photo_path ? '<p class="muted small">Loading photo…</p>' : '<p class="muted small">No photo or file was added.</p>'}</div>
+        <div>
+          <p class="eyebrow" style="margin-bottom:2px">${esc(r.kind === "bill" ? "Vendor bill" : "Receipt")} · sent in by ${esc(r.person_name)} · ${esc(new Date(r.created_at).toLocaleString())}</p>
+          <h2 style="margin-bottom:8px">${esc(r.vendor)} · ${esc(signedMoney(r.amount))}</h2>
+          <div>${rcStatusBadge(r)}${r.qb_entered_at ? ` <span class="small muted">on ${esc(niceDate(r.qb_entered_at))}${r.qb_entered_by ? " by " + esc(personName(r.qb_entered_by)) : ""}</span>` : ""}${r.billed_at ? ` <span class="badge approved">Billed ${esc(shortDate(r.billed_at))}</span>` : ""}</div>
+          ${flags.length ? `<div class="rc-flag"><strong>Possible duplicate</strong>${flags.map((m) => `
+            <div class="rc-flag-row"><div>${esc(m.other.vendor)} ${esc(signedMoney(m.other.amount))} on ${esc(shortDate(m.other.purchase_date))}, ${esc(m.other.person_name)} · ${rcStatusBadge(m.other)}<div class="small muted">${esc(m.reason)}</div></div>
+              <div class="btn-row"><button type="button" class="ghost small" data-other="${esc(m.other.id)}">Open it</button><button type="button" class="secondary small" data-clear="${esc(m.other.id)}">Not a duplicate</button>${r.status !== "entered" ? `<button type="button" class="danger small" data-dupof="${esc(m.other.id)}">Set this one aside</button>` : ""}</div></div>`).join("")}</div>` : ""}
+          ${ov.length ? `<div class="rc-flag" style="border-left-color:var(--leaf);background:#F6FBEF"><strong>Materials also logged on time entries</strong><div class="small muted">Check these aren't the same purchase billed twice.</div>${ov.map((o) => `<div class="small" style="margin-top:4px">${esc(shortDate(o.date))}, ${esc(o.person)}: ${esc(o.materials)}</div>`).join("")}</div>` : ""}
+          <div class="grid2" style="margin-top:12px">
+            <div class="field"><label for="rdVendor">Vendor</label><input id="rdVendor" value="${esc(r.vendor)}"></div>
+            <div class="field"><label for="rdAmount">Amount ($, minus for a credit)</label><input id="rdAmount" type="number" step="0.01" value="${esc(r.amount.toFixed(2))}"></div>
+            <div class="field"><label for="rdDate">${r.kind === "bill" ? "Bill date" : "Date"}</label><input id="rdDate" type="date" value="${esc(r.purchase_date)}"></div>
+            <div class="field"><label for="rdRef">${r.kind === "bill" ? "Invoice #" : "Receipt #"}</label><input id="rdRef" value="${esc(r.ref_number || "")}"></div>
+            <div class="field"><label for="rdType">Type</label><select id="rdType">${RC_TYPES.map(([v, l]) => `<option value="${v}" ${r.cost_type === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+            <div class="field"><label for="rdClient">Client</label><input id="rdClient" list="rqClientList2" value="${esc(client ? client.name : "")}" placeholder="None for overhead"><datalist id="rqClientList2">${state.lists.clients.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
+            <div class="field"><label for="rdPaid">Paid with</label><select id="rdPaid">${Object.entries(RC_PAID).map(([k, l]) => `<option value="${k}" ${r.paid_with === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+            <div class="field"><label for="rdCard">Card last 4</label><input id="rdCard" maxlength="4" inputmode="numeric" value="${esc(r.card_last4 || "")}"></div>
+            <div class="field"><label for="rdProperty">Property</label><input id="rdProperty" value="${esc(r.property || "")}"></div>
+            ${r.kind === "bill" ? `<div class="field"><label for="rdDue">Due date</label><input id="rdDue" type="date" value="${esc(r.due_date || "")}"></div>` : "<div></div>"}
+          </div>
+          <div class="field"><label for="rdNotes">What it was for</label><textarea id="rdNotes" maxlength="500">${esc(r.notes || "")}</textarea></div>
+          <div class="field"><label for="rdAdmin">Office note</label><input id="rdAdmin" value="${esc(r.admin_note || "")}" placeholder="Only admins see this"></div>
+          <div class="btn-row">
+            <button type="button" data-save class="secondary">Save changes</button>
+            ${r.status === "to_review" ? `<button type="button" data-entered>Mark entered in QuickBooks</button>` : ""}
+            ${r.status === "entered" ? `<button type="button" class="secondary" data-unenter>Undo "entered"</button>` : ""}
+            ${r.status === "duplicate" ? `<button type="button" class="secondary" data-restore>Put back in the queue</button>` : ""}
+            ${r.cost_type === "billable" && r.status !== "duplicate" ? (r.billed_at ? `<button type="button" class="secondary" data-unbill>Undo "billed"</button>` : `<button type="button" class="secondary" data-bill>Mark billed to client</button>`) : ""}
+          </div>
+          <div class="btn-row" style="margin-top:10px">
+            <button type="button" class="ghost small" data-hist>History</button>
+            <button type="button" class="danger small" data-del>Delete</button>
+            <span style="flex:1"></span>
+            <button type="button" class="secondary" data-close>Close</button>
+          </div>
+        </div>
+      </div>`,
+    (m, close) => {
+      m.classList.add("wide");
+      if (r.photo_path) S.receiptFileUrl(r.photo_path).then((url) => {
+        const box = $("#rdPhoto", m); if (!box) return;
+        if (!url) { box.innerHTML = '<p class="muted small">The photo isn\'t available (demo mode keeps only small photos).</p>'; return; }
+        const pdf = r.photo_type === "application/pdf" || /\.pdf$/i.test(r.photo_path);
+        box.innerHTML = pdf ? `<a class="btn secondary" href="${esc(url)}" target="_blank" rel="noopener">Open the PDF</a>` : `<a href="${esc(url)}" target="_blank" rel="noopener" title="Open full size"><img src="${esc(url)}" alt="Receipt"></a>`;
+      }).catch((e) => { const box = $("#rdPhoto", m); if (box) box.textContent = S.friendlyError(e); });
+      const after = (msg) => { close(); state.rc.all = null; toast(msg); renderReceipts(); };
+      const update = async (patch, msg) => { try { await S.updateReceipts([r.id], patch); after(msg); } catch (e) { fail(e); } };
+      $("[data-close]", m).onclick = close;
+      $$("[data-other]", m).forEach((b) => (b.onclick = () => { close(); receiptDetail(data.all.find((x) => x.id === b.dataset.other)); }));
+      $$("[data-clear]", m).forEach((b) => (b.onclick = () => update({ cleared_matches: Array.from(new Set((r.cleared_matches || []).concat(b.dataset.clear))) }, "Noted: not a duplicate.")));
+      $$("[data-dupof]", m).forEach((b) => (b.onclick = () => update({ status: "duplicate", duplicate_of: b.dataset.dupof }, "Set aside as a duplicate. It won't be entered or billed.")));
+      $("[data-save]", m).onclick = async () => {
+        const v = $("#rdClient", m).value.trim().toLowerCase();
+        const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
+        const type = $("#rdType", m).value;
+        if (type !== "overhead" && !c) return toast("Pick a client from the list, or choose Overhead.", true);
+        const card = $("#rdCard", m).value.trim();
+        if (card && !/^\d{4}$/.test(card)) return toast("Card: use the last 4 digits.", true);
+        try {
+          await S.saveReceipt({
+            id: r.id, kind: r.kind, vendor: $("#rdVendor", m).value, amount: Number($("#rdAmount", m).value), purchase_date: $("#rdDate", m).value,
+            due_date: $("#rdDue", m) ? $("#rdDue", m).value || null : r.due_date, ref_number: $("#rdRef", m).value.trim() || null,
+            cost_type: type, client_id: type === "overhead" ? null : c.id, paid_with: $("#rdPaid", m).value, card_last4: card || null,
+            property: $("#rdProperty", m).value.trim() || null, notes: $("#rdNotes", m).value.trim() || null, admin_note: $("#rdAdmin", m).value.trim() || null,
+          }, true);
+          after("Changes saved.");
+        } catch (e) { fail(e); }
+      };
+      const ent = $("[data-entered]", m);
+      if (ent) ent.onclick = () => { close(); markEnteredModal([r.id], 0, flags.length); };
+      const un = $("[data-unenter]", m);
+      if (un) un.onclick = async () => { if (await confirmBox("Undo entered?", "Puts this back in the review queue. Only do this if it isn't in QuickBooks, or you've taken it out.", "Undo")) update({ status: "to_review" }, "Back in the review queue."); };
+      const rs = $("[data-restore]", m);
+      if (rs) rs.onclick = () => update({ status: "to_review" }, "Back in the review queue.");
+      const bl = $("[data-bill]", m);
+      if (bl) bl.onclick = () => update({ billed_at: today() }, "Marked billed to the client.");
+      const ub = $("[data-unbill]", m);
+      if (ub) ub.onclick = () => update({ billed_at: null }, "Back on the unbilled list.");
+      $("[data-hist]", m).onclick = () => receiptHistoryModal(r);
+      $("[data-del]", m).onclick = async () => {
+        close();
+        if (!(await confirmBox("Delete receipt?", `${r.vendor} ${signedMoney(r.amount)} on ${niceDate(r.purchase_date)}, and its photo. If it's a copy of another receipt, "Set this one aside" keeps a record instead. This can't be undone.`, "Delete"))) return;
+        try { await S.deleteReceipt(r); state.rc.all = null; toast("Deleted."); renderReceipts(); } catch (e) { fail(e); }
+      };
+    });
+  }
+
+  async function receiptHistoryModal(r) {
+    let rows = [];
+    try { rows = await S.receiptHistory(r.id); } catch (e) { return fail(e); }
+    const fields = { vendor: "Vendor", amount: "Amount", purchase_date: "Date", ref_number: "Number", cost_type: "Type", client_id: "Client", paid_with: "Paid with", card_last4: "Card", status: "Status", qb_entered_at: "Entered in QuickBooks", billed_at: "Billed", notes: "What it was for", admin_note: "Office note" };
+    const show = (k, v) => {
+      if (v == null || v === "") return "—";
+      if (k === "client_id") { const c = clientById(v); return c ? c.name : v; }
+      if (k === "cost_type") return rcTypeLabel(v);
+      if (k === "status") return (RC_STATUS[v] || [v])[0];
+      if (k === "paid_with") return RC_PAID[v] || v;
+      return v;
+    };
+    const html = rows.map((h) => {
+      let detail = "";
+      if (h.action === "update" && h.old_data && h.new_data) {
+        detail = Object.keys(fields).filter((k) => String(h.old_data[k]) !== String(h.new_data[k]))
+          .map((k) => `<div class="small">${fields[k]}: <s>${esc(show(k, h.old_data[k]))}</s> → ${esc(show(k, h.new_data[k]))}</div>`).join("") || `<div class="small muted">No visible change</div>`;
+      }
+      return `<div class="entry"><div><div class="title">${esc({ insert: "Sent in", update: "Changed", delete: "Deleted" }[h.action] || h.action)} by ${esc(personName(h.changed_by))}</div><div class="meta">${esc(new Date(h.changed_at).toLocaleString())}</div>${detail}</div></div>`;
+    }).join("");
+    modal(`<h2>Receipt history</h2><p class="small muted">${esc(r.vendor)} · ${esc(signedMoney(r.amount))} · ${esc(niceDate(r.purchase_date))}</p>${html || "<p class='muted'>No history yet.</p>"}<div class="btn-row" style="justify-content:flex-end;margin-top:12px"><button data-close>Close</button></div>`,
+      (m, close) => { $("[data-close]", m).onclick = close; });
+  }
+
+  // ---------- admin: reports ----------
+  function renderReceiptReports(body) {
+    const lm = lastMonth();
+    const rr = state.rc.reports || (state.rc.reports = { month: lm.from.slice(0, 7), from: "", to: today() });
+    body.innerHTML = `
+      <div class="card">
+        <h2>Unbilled client costs</h2>
+        <p class="small muted">Billable receipts and bills not marked as billed yet, by client: one summary tab and one tab per client. Receipts set aside as duplicates are left out.</p>
+        <div class="grid4">
+          <div class="field"><label for="ruFrom">From</label><input type="date" id="ruFrom" value="${esc(rr.from)}"></div>
+          <div class="field"><label for="ruTo">To</label><input type="date" id="ruTo" value="${esc(rr.to)}"></div>
+        </div>
+        <button type="button" id="ruGo">Download</button>
+      </div>
+      <div class="card">
+        <h2>Likely duplicates</h2>
+        <p class="small muted">Every pair of receipts that looks like the same purchase, side by side, strongest first: same photo, same vendor and number, or same vendor and amount within 3 days. Pairs you've marked "Not a duplicate" are left out. A second tab lists receipts where materials were also logged on a time entry.</p>
+        <button type="button" id="rdGo">Download</button>
+      </div>
+      <div class="card">
+        <h2>Monthly list by card</h2>
+        <p class="small muted">Everything sent in for one month, with a tab for each card (to check against the card statement), one for things paid personally, and one for vendor bills.</p>
+        <div class="grid4"><div class="field"><label for="rmMonth">Month</label><input type="month" id="rmMonth" value="${esc(rr.month)}"></div></div>
+        <button type="button" id="rmGo">Download</button>
+      </div>`;
+    $("#ruFrom").onchange = (e) => { rr.from = e.target.value; };
+    $("#ruTo").onchange = (e) => { rr.to = e.target.value; };
+    $("#rmMonth").onchange = (e) => { rr.month = e.target.value; };
+    const data = async () => state.rc.all || (await loadReceiptData());
+    $("#ruGo").onclick = async () => {
+      try {
+        const { all } = await data();
+        const rows = all.filter((r) => r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate" && (!rr.from || r.purchase_date >= rr.from) && (!rr.to || r.purchase_date <= rr.to));
+        if (!rows.length) return toast("Nothing billable is waiting to be billed in these dates.");
+        await Exports.exportUnbilledCosts(rows, { from: rr.from, to: rr.to });
+      } catch (e) { fail(e); }
+    };
+    $("#rdGo").onclick = async () => {
+      try {
+        const { all, dups, overlaps } = await data();
+        await Exports.exportReceiptDuplicates(dups.pairs, all.filter((r) => overlaps[r.id]).map((r) => ({ r, hits: overlaps[r.id] })));
+      } catch (e) { fail(e); }
+    };
+    $("#rmGo").onclick = async () => {
+      if (!rr.month) return toast("Pick a month.");
+      try {
+        const { all } = await data();
+        const [y, mo] = rr.month.split("-").map(Number);
+        const from = `${rr.month}-01`, to = isoDate(new Date(y, mo, 0));
+        const rows = all.filter((r) => r.purchase_date >= from && r.purchase_date <= to);
+        if (!rows.length) return toast("Nothing was sent in for that month.");
+        await Exports.exportReceiptsByCard(rows, { from, to, month: niceDate(from, { month: "long", year: "numeric" }) });
+      } catch (e) { fail(e); }
+    };
+  }
+
+  // ---------- admin: who gets the email ----------
+  async function renderReceiptSettings(body) {
+    body.innerHTML = `<div class="card"><p class="muted">Loading…</p></div>`;
+    let s;
+    try { s = await S.receiptSettings(); } catch (e) { body.innerHTML = `<div class="card">${esc(S.friendlyError(e))}</div>`; return; }
+    body.innerHTML = `
+      <div class="card">
+        <h2>Email each new receipt or bill to</h2>
+        <p class="small muted">Every time someone sends in a receipt or vendor bill, these people get an email with the details and the photo attached, plus a warning when it looks like a duplicate. Replying to the email goes to the person who sent it in. Nobody gets an email about a receipt they sent in themselves.</p>
+        <div class="field"><label for="rsTo">Email addresses, one per line</label><textarea id="rsTo" rows="4" placeholder="name@harmonyhorticulture.com">${esc((s.notify_to || []).join("\n"))}</textarea></div>
+        ${S.mode === "demo" ? `<p class="small muted">Demo mode doesn't send email.</p>` : ""}
+        <button type="button" id="rsSave">Save</button>
+      </div>`;
+    $("#rsSave").onclick = async () => {
+      const list = $("#rsTo").value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+      const bad = list.filter((x) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+      if (bad.length) return toast(`Check ${bad.join(", ")}: that doesn't look like an email address.`, true);
+      try { await S.saveReceiptSettings({ notify_to: Array.from(new Set(list)) }); toast("Saved."); } catch (e) { fail(e); }
+    };
+  }
+
+  // =====================================================================
   // Start
   // =====================================================================
   $("#signOutBtn").onclick = () => S.signOut();
   $("#signOutBtnMobile").onclick = () => S.signOut();
   $("#resetDemoBtn").onclick = async () => {
     if (!(await confirmBox("Reset demo data?", "This clears everything you've tried in demo mode and starts fresh.", "Reset"))) return;
-    await S.resetDemo(); state.form = null; startApp();
+    await S.resetDemo(); state.form = null; state.rc = null; startApp();
   };
 
   S.onAuthChange((event) => {
-    if (event === "SIGNED_OUT") { state.me = null; state.view = "log"; state.form = null; state.review = null; renderSignIn(); }
+    if (event === "SIGNED_OUT") { state.me = null; state.view = "log"; state.form = null; state.review = null; state.rc = null; renderSignIn(); }
     else if (event === "SIGNED_IN" || event === "PASSWORD_RECOVERY" || event === "USER_UPDATED") {
       if (event === "USER_UPDATED" && state.me && !state.me.needs_password) return;
       if (event === "SIGNED_IN" && state.me && !$("#appView").classList.contains("hidden")) return; // token refresh on tab focus

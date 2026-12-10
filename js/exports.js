@@ -400,5 +400,163 @@
     await download(wb, `${person} - Consultant Check - ${from} to ${to}.xlsx`);
   }
 
-  window.Exports = { exportEntries, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck };
+
+  // =====================================================================
+  // Receipts and bills
+  // =====================================================================
+  const RC_TYPE = { billable: "Billable", estimated: "Estimated job", overhead: "Overhead" };
+  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Bill to pay" };
+  const RC_STATUS = { to_review: "To review", entered: "Entered in QuickBooks", duplicate: "Set aside: duplicate" };
+  const sumAmt = (list) => list.reduce((s, r) => s + Number(r.amount), 0);
+  const byReceiptDate = (a, b) => (a.purchase_date + (a.created_at || "")).localeCompare(b.purchase_date + (b.created_at || ""));
+  const receiptColumns = (opts = {}) => [
+    { header: "Date", key: "date", width: 12, numFmt: DATE },
+    { header: "Vendor", key: "vendor", width: 26, wrap: true },
+    { header: "Receipt / Invoice #", key: "ref", width: 14 },
+    { header: "Amount", key: "amount", width: 12, numFmt: MONEY, align: "right" },
+    ...(opts.noClient ? [] : [{ header: "Client", key: "client", width: 28, wrap: true }]),
+    { header: "Type", key: "type", width: 14 },
+    { header: "Paid with", key: "paid", width: 18 },
+    { header: "What it was for", key: "notes", width: 36, wrap: true },
+    { header: "Sent in by", key: "person", width: 18 },
+    { header: "QuickBooks", key: "status", width: 20 },
+    { header: "Billed", key: "billed", width: 12, numFmt: DATE },
+    ...(opts.flags ? [{ header: "Check", key: "check", width: 34, wrap: true }] : []),
+  ];
+  const receiptRow = (r, opts = {}) => ({
+    date: fmtDate(r.purchase_date),
+    vendor: r.vendor + (r.kind === "bill" ? " (bill)" : ""),
+    ref: r.ref_number || "",
+    amount: Number(r.amount),
+    client: r.cost_type === "overhead" ? "Overhead" : (r.client_name || "") + (r.property && r.property !== r.client_name ? ` · ${r.property}` : ""),
+    type: RC_TYPE[r.cost_type] || r.cost_type,
+    paid: RC_PAID[r.paid_with] + (r.card_last4 ? " " + r.card_last4 : ""),
+    notes: r.notes || "",
+    person: r.person_name,
+    status: (RC_STATUS[r.status] || r.status) + (r.qb_entered_at ? " " + fmtDate(r.qb_entered_at).toLocaleDateString() : ""),
+    billed: r.billed_at ? fmtDate(r.billed_at) : null,
+    check: [...((opts.flags && opts.flags[r.id]) || []).map((m) => `Possible duplicate: ${m.reason}`), ...((opts.overlaps && opts.overlaps[r.id]) ? ["Materials also logged on a time entry"] : [])].join("; "),
+  });
+
+  // The review queue as it's filtered on screen
+  async function exportReceipts(list, { title, subtitle, filename, flags, overlaps }) {
+    const wb = new ExcelJS.Workbook();
+    const rows = list.slice().sort(byReceiptDate);
+    await brandedSheet(wb, new Set(), {
+      name: "Receipts", title, subtitle, columns: receiptColumns({ flags: true }),
+      rows: rows.map((r) => receiptRow(r, { flags, overlaps })), emptyText: "No receipts match these filters.",
+      totals: { vendor: `${rows.length} receipts`, amount: sumAmt(rows) },
+    });
+    await download(wb, filename);
+  }
+
+  // Billable costs not billed to the client yet: a summary tab, then one tab per client
+  async function exportUnbilledCosts(list, { from, to }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const sub = `Billable, not billed yet · ${rangeText(from, to)}`;
+    const groups = new Map();
+    list.slice().sort(byReceiptDate).forEach((r) => {
+      const k = r.client_name || "No client";
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    });
+    const names = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
+    await brandedSheet(wb, used, {
+      name: "Summary", title: "Unbilled client costs", subtitle: sub,
+      columns: [
+        { header: "Client", key: "client", width: 36, wrap: true },
+        { header: "Receipts", key: "count", width: 10, align: "right" },
+        { header: "Oldest", key: "oldest", width: 12, numFmt: DATE },
+        { header: "Not in QuickBooks yet", key: "open", width: 14, numFmt: MONEY, align: "right" },
+        { header: "Total cost", key: "amount", width: 14, numFmt: MONEY, align: "right" },
+      ],
+      rows: names.map((n) => { const g = groups.get(n); return { client: n, count: g.length, oldest: fmtDate(g[0].purchase_date), open: sumAmt(g.filter((r) => r.status !== "entered")) || null, amount: sumAmt(g) }; }),
+      totals: { client: "Total", count: list.length, open: sumAmt(list.filter((r) => r.status !== "entered")), amount: sumAmt(list) },
+    });
+    for (const n of names) {
+      const g = groups.get(n);
+      await brandedSheet(wb, used, {
+        name: n, title: n, subtitle: sub, columns: receiptColumns({ noClient: true }),
+        rows: g.map((r) => receiptRow(r)), totals: { vendor: "Total", amount: sumAmt(g) },
+      });
+    }
+    await download(wb, `Harmony Horticulture Unbilled Client Costs ${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  // Pairs that look like the same purchase, side by side
+  async function exportReceiptDuplicates(pairs, overlaps) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const LEVEL = { strong: "Very likely", likely: "Likely", possible: "Possible" };
+    const side = (r) => `${r.vendor} · ${fmtDate(r.purchase_date).toLocaleDateString()}${r.ref_number ? " · #" + r.ref_number : ""}\n${r.cost_type === "overhead" ? "Overhead" : r.client_name} · ${r.person_name}\n${RC_STATUS[r.status]}`;
+    await brandedSheet(wb, used, {
+      name: "Likely duplicates", title: "Likely duplicates", subtitle: `${pairs.length} pairs to check · nothing has been changed`,
+      columns: [
+        { header: "How likely", key: "level", width: 12 },
+        { header: "Why", key: "reason", width: 30, wrap: true },
+        { header: "First sent in", key: "a", width: 40, wrap: true },
+        { header: "Amount", key: "aAmt", width: 12, numFmt: MONEY, align: "right" },
+        { header: "Sent in again", key: "b", width: 40, wrap: true },
+        { header: "Amount", key: "bAmt", width: 12, numFmt: MONEY, align: "right" },
+      ],
+      rows: pairs.map((p) => ({ level: LEVEL[p.level], reason: p.reason, a: side(p.a), aAmt: Number(p.a.amount), b: side(p.b), bAmt: Number(p.b.amount) })),
+      emptyText: "No likely duplicates.",
+    });
+    await brandedSheet(wb, used, {
+      name: "Materials logged too", title: "Materials logged too", subtitle: "Receipts where materials were also logged on a time entry for the same client within a day",
+      columns: [
+        { header: "Receipt date", key: "date", width: 12, numFmt: DATE },
+        { header: "Vendor", key: "vendor", width: 24, wrap: true },
+        { header: "Amount", key: "amount", width: 12, numFmt: MONEY, align: "right" },
+        { header: "Client", key: "client", width: 28, wrap: true },
+        { header: "Receipt sent in by", key: "person", width: 18 },
+        { header: "Time entries with materials", key: "hits", width: 60, wrap: true },
+      ],
+      rows: overlaps.map(({ r, hits }) => ({ date: fmtDate(r.purchase_date), vendor: r.vendor, amount: Number(r.amount), client: r.client_name, person: r.person_name, hits: hits.map((h) => `${fmtDate(h.date).toLocaleDateString()}, ${h.person}: ${h.materials}`).join("\n") })),
+      emptyText: "None.",
+    });
+    await download(wb, `Harmony Horticulture Likely Duplicate Receipts ${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  // One month: a tab per card, then paid personally, then vendor bills
+  async function exportReceiptsByCard(list, { from, to, month }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const live = list.filter((r) => r.status !== "duplicate").sort(byReceiptDate);
+    const groups = new Map();
+    const add = (k, r) => { if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); };
+    live.forEach((r) => {
+      if (r.kind === "bill" && r.paid_with === "account") add("Vendor bills", r);
+      else if (r.paid_with === "personal") add("Paid personally", r);
+      else add(r.card_last4 ? `Card ${r.card_last4}` : "Card (no number)", r);
+    });
+    const order = (k) => (k.startsWith("Card ") ? "0" + k : k === "Paid personally" ? "1" : "2");
+    const keys = Array.from(groups.keys()).sort((a, b) => order(a).localeCompare(order(b)));
+    const sub = `${month} · ${rangeText(from, to)}`;
+    await brandedSheet(wb, used, {
+      name: "Summary", title: "Receipts by card", subtitle: sub,
+      columns: [
+        { header: "", key: "k", width: 26 },
+        { header: "Receipts", key: "count", width: 10, align: "right" },
+        { header: "Billable", key: "billable", width: 13, numFmt: MONEY, align: "right" },
+        { header: "Estimated job", key: "estimated", width: 13, numFmt: MONEY, align: "right" },
+        { header: "Overhead", key: "overhead", width: 13, numFmt: MONEY, align: "right" },
+        { header: "Total", key: "amount", width: 13, numFmt: MONEY, align: "right" },
+        { header: "To review", key: "open", width: 10, align: "right" },
+      ],
+      rows: keys.map((k) => { const g = groups.get(k); const t = (c) => sumAmt(g.filter((r) => r.cost_type === c)); return { k, count: g.length, billable: t("billable"), estimated: t("estimated"), overhead: t("overhead"), amount: sumAmt(g), open: g.filter((r) => r.status === "to_review").length || null }; }),
+      totals: { k: "Total", count: live.length, amount: sumAmt(live) },
+      emptyText: "Nothing sent in this month.",
+    });
+    for (const k of keys) {
+      const g = groups.get(k);
+      await brandedSheet(wb, used, { name: k, title: k, subtitle: sub, columns: receiptColumns(), rows: g.map((r) => receiptRow(r)), totals: { vendor: "Total", amount: sumAmt(g) } });
+    }
+    const dups = list.filter((r) => r.status === "duplicate");
+    if (dups.length) await brandedSheet(wb, used, { name: "Set aside", title: "Set aside as duplicates", subtitle: `${sub} · not counted above`, columns: receiptColumns(), rows: dups.map((r) => receiptRow(r)) });
+    await download(wb, `Harmony Horticulture Receipts by Card ${month}.xlsx`);
+  }
+
+  window.Exports = { exportEntries, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard };
 })();

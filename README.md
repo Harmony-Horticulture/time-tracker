@@ -13,6 +13,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Sees their day and week with totals, with weekdays that have no time highlighted
 - Edits or deletes their own entries until they go into a QuickBooks file
 - Downloads their own time as a branded Excel file
+- **Receipts:** sends in every receipt or vendor bill with a photo or PDF: vendor, amount (or a return/credit), date, card last 4 or "paid personally", receipt or invoice number, the client and property, and whether it's **Billable**, an **Estimated job** or **Overhead**. Before saving it warns if it looks like one anyone already sent in. Each one is emailed to the office with the photo attached. People can edit or delete their own until an admin has dealt with it
 - Opens the report-building app from **Build a report** in the menu (set its address as `REPORT_BUILDER_URL` in `js/config.js`)
 - Opens the **SOPs** library from the menu: every SOP to read on screen or download as a PDF (it lives in the report-building app, same login)
 
@@ -21,6 +22,9 @@ A simple web app for logging billable time and materials, for consultants on the
 - Edit anyone's entry (every change is kept in the entry's history), and unlock entries that are already in a QuickBooks file
 - Download: the filtered list, **Time by person** (summary tab plus one tab per person, people with no time show 0), a **client summary** of time and materials (one client, or every client with one tab each), and a **QuickBooks file** in the same columns as the QuickBooks bill sheet (Product/Service, Description, Qty, Customer). Entries go into a QuickBooks file only once, and anything that can't be billed yet is listed on a "Held back" tab
 - **Consultant check:** before paying a consultant's bill, pick the person and month and add the bill or time log they sent (their own time log, or the QuickBooks bill sheet). The app lines it up visit by visit against the time they logged here and lists anything that doesn't match: on the bill but not in the app, in the app but not on the bill, or different hours. It also shows the bill total, what you've paid, what's still owed, and any of their bills QuickBooks still shows as unpaid (from the dashboard's A/P report). Download it as a branded Excel file. Nothing is saved or changed
+- **Receipts review queue:** every receipt and bill with filters (status, type, person, client, dates, only possible duplicates). Open one to see the photo, fix any detail, and check its duplicate flags: **Not a duplicate**, or **Set this one aside** so it's kept on record but never entered or billed. Tick receipts and **Mark entered in QuickBooks** once you've keyed them in (nothing is sent to QuickBooks), and **Mark billed to client** once a billable cost is on an invoice. Every change is kept in the receipt's history
+- **Duplicate check:** flags receipts with the same photo, the same vendor and receipt/invoice number, the same vendor and amount within 3 days, or the same amount on the same day and card. It also flags billable receipts where materials were logged on a time entry for the same client within a day, so the same purchase isn't billed twice
+- **Receipts reports** (branded Excel): **Unbilled client costs** (by client, one tab each), **Likely duplicates** (pairs side by side) and a **Monthly list by card** to check against the card statement. **Email settings** picks who gets the email for each new receipt
 - Invite people and set their role, QuickBooks name and active status
 - Manage clients (QuickBooks full names, properties, one-off or recurring), materials (units, prices, retire), services (QuickBooks Product/Service, who it's for, billable or not), and review new materials people typed in
 - Update clients and services from QuickBooks export files, and materials from the Materials Price List
@@ -44,11 +48,14 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `js/store.js` | Talks to the database (or to demo data in the browser) |
 | `js/exports.js` | Excel downloads |
 | `js/importers.js` | Reads QuickBooks and price list files for the list updates |
+| `js/receipt-match.js` | Spots likely duplicate receipts |
 | `supabase/01_schema.sql` | Database tables and security rules |
 | `supabase/02_seed.sql` | Starting clients, materials and service types |
 | `supabase/03_add_technician_role.sql` | Adds the Technician role |
 | `supabase/04_quickbooks_lists_and_site_minimum.sql` | One-off customers, site minimum amount, services and materials from your files |
 | `supabase/05_fix_access.sql` | Lets signed-in people reach the tables and makes sure there's an admin |
+| `supabase/07_receipts.sql` | Receipts and bills, their photo folder, history and email settings |
+| `supabase/functions/receipt-notify` | Emails each new receipt or bill with the photo attached |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |
 
 ## Not built yet
@@ -57,4 +64,4 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 - Automatic nightly sync of the client list from QuickBooks (TT-05). For now, upload a QuickBooks customer export in Lists > Clients.
 - Saving entries with no signal and syncing later (TT-12)
 - 6 PM reminders for people with no time logged (TT-23)
-- Receipt photos on materials (TT-17)
+- Reading the vendor, amount and date off a receipt photo automatically (for now they're typed in)
