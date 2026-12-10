@@ -9,7 +9,9 @@
 // nothing came in.
 //
 // Secrets (Edge Functions > Secrets):
-//   DIGEST_KEY           a long random password; the cron job sends the same one
+//   DIGEST_KEY           optional: a long random password the cron job sends.
+//                        If not set, the key saved in the vault as
+//                        receipt_digest_key is used instead.
 //   GMAIL_APP_PASSWORD   the same one send-report and receipt-notify use
 // Optional:
 //   GMAIL_USER           sending mailbox (default accounting@harmonyhorticulture.com)
@@ -48,10 +50,19 @@ function serviceKey() {
 
 Deno.serve(async (req) => {
   try {
-    const key = Deno.env.get("DIGEST_KEY") || "";
-    if (!key || req.headers.get("x-digest-key") !== key) return json({ error: "Not allowed" }, 401);
-    const body = await req.json().catch(() => ({}));
     const sb = createClient(Deno.env.get("SUPABASE_URL")!, serviceKey(), { auth: { persistSession: false } });
+    // The cron job's key must match DIGEST_KEY, or, when that secret isn't
+    // set, the receipt_digest_key saved in the database vault.
+    const sent = req.headers.get("x-digest-key") || "";
+    const envKey = Deno.env.get("DIGEST_KEY") || "";
+    let allowed = false;
+    if (sent && envKey) allowed = sent === envKey;
+    else if (sent) {
+      const { data } = await sb.rpc("receipt_digest_key_ok", { p_key: sent });
+      allowed = data === true;
+    }
+    if (!allowed) return json({ error: "Not allowed" }, 401);
+    const body = await req.json().catch(() => ({}));
 
     // Yesterday in Arizona (no daylight saving: always UTC-7)
     const az = new Date(Date.now() - 7 * 3600000);

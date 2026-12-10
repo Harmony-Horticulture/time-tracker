@@ -103,8 +103,8 @@ The **Receipts** page lets everyone send in a receipt or invoice with a photo, s
 
 1. In Supabase, open **SQL Editor > New query**, paste [`supabase/07_receipts.sql`](../supabase/07_receipts.sql) and click **Run**. It adds the receipts tables, the private **receipts** folder for photos, and the security rules. Safe to run more than once.
 2. **Morning summary** (one email a day at 7 AM Arizona time with the day before's receipts, photos attached):
-   - Make up a long random password (for example from a password manager). In **Edge Functions > Secrets**, add it as `DIGEST_KEY`. `GMAIL_APP_PASSWORD` should already be there from the report app.
-   - **Edge Functions > Deploy a new function > Via Editor**, name it `receipt-digest`, paste [`supabase/functions/receipt-digest/index.ts`](../supabase/functions/receipt-digest/index.ts), turn **Verify JWT off** (the function checks `DIGEST_KEY` itself) and click **Deploy**.
+   - Make up a long random password (for example from a password manager). You'll save it in the vault with the cron block below; the function checks it there. (Adding it as a `DIGEST_KEY` secret also works, but then both copies must match.) `GMAIL_APP_PASSWORD` should already be there from the report app.
+   - **Edge Functions > Deploy a new function > Via Editor**, name it `receipt-digest`, paste [`supabase/functions/receipt-digest/index.ts`](../supabase/functions/receipt-digest/index.ts), turn **Verify JWT off** (the function checks the key itself) and click **Deploy**.
    - In the SQL Editor, run the commented block at the end of `07_receipts.sql` with the same password and your project address filled in. It turns on `pg_cron` and `pg_net` and schedules the summary.
 3. **Email per receipt** (optional, off unless turned on in the app): deploy [`supabase/functions/receipt-notify/index.ts`](../supabase/functions/receipt-notify/index.ts) as `receipt-notify` with **Verify JWT** on.
 4. In the app, open **Receipts > Settings**: check the email addresses, the company cards (name and last 4) and which emails are on.

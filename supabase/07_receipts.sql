@@ -250,3 +250,17 @@ create policy "receipt files delete" on storage.objects for delete
 --     body := '{}'::jsonb
 --   );
 -- $cron$);
+
+-- Lets the receipt-digest function check the cron job's key against the
+-- vault, so the key lives in one place. Only the server can call it.
+create or replace function public.receipt_digest_key_ok(p_key text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from vault.decrypted_secrets where name = 'receipt_digest_key' and decrypted_secret = p_key);
+$$;
+revoke all on function public.receipt_digest_key_ok(text) from public, anon, authenticated;
+grant execute on function public.receipt_digest_key_ok(text) to service_role;
+
+-- The email functions read receipts, settings, clients and names with the
+-- server key, which this project doesn't grant by default.
+grant select on public.receipts, public.clients, public.profiles to service_role;
+grant select, update on public.receipt_settings to service_role;
