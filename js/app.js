@@ -251,8 +251,9 @@
     });
     if (!shownAdmin) side += reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`);
     $("#sideNav").innerHTML = side;
-    const bottom = items.map((i) => `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${esc(i.label)}</button>`);
-    bottom.splice(4, 0, reportLink("nav-link", "Report"), sopsLink("nav-link", "SOPs"));
+    // Phone menu: big buttons with icons; past the first four, the rest open from More (js/bottomnav.js)
+    const bottom = items.map((i) => `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${ICONS[i.id] || ""}<span>${esc(i.label)}</span></button>`);
+    bottom.splice(4, 0, reportLink("nav-link", `${ICONS.report}<span>Report</span>`), sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`));
     $("#bottomNav").innerHTML = bottom.join("");
     $$("[data-view]").forEach((b) => (b.onclick = () => go(b.dataset.view)));
   }
