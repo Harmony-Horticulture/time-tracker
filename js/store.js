@@ -85,8 +85,8 @@
     };
   }
   // Only the columns people fill in; who sent it and its status are set by the database rules
-  const RECEIPT_FIELDS = ["kind", "vendor", "amount", "purchase_date", "due_date", "paid_with", "card_last4", "ref_number", "cost_type", "client_id", "property", "notes", "photo_path", "photo_name", "photo_type", "photo_hash"];
-  const ADMIN_RECEIPT_FIELDS = ["status", "qb_entered_at", "billed_at", "duplicate_of", "cleared_matches", "admin_note", "user_id"];
+  const RECEIPT_FIELDS = ["kind", "vendor", "amount", "purchase_date", "due_date", "paid_with", "card_name", "card_last4", "reimbursable", "ref_number", "cost_type", "client_id", "property", "notes", "photo_path", "photo_name", "photo_type", "photo_hash"];
+  const ADMIN_RECEIPT_FIELDS = ["status", "qb_entered_at", "billed_at", "reimbursed_at", "duplicate_of", "cleared_matches", "admin_note", "user_id"];
   function receiptRow(r, admin) {
     const row = {};
     RECEIPT_FIELDS.concat(admin ? ADMIN_RECEIPT_FIELDS : []).forEach((k) => { if (r[k] !== undefined) row[k] = r[k] === "" ? null : r[k]; });
@@ -94,15 +94,17 @@
     if (row.amount != null) row.amount = Number(row.amount);
     if (row.client_id != null) row.client_id = Number(row.client_id);
     if (row.cost_type === "overhead") { row.client_id = null; }
-    if (row.paid_with && row.paid_with !== "card") row.card_last4 = null;
+    if (row.paid_with && row.paid_with !== "card") { row.card_last4 = null; row.card_name = null; }
+    if (row.reimbursable !== undefined) row.reimbursable = !!row.reimbursable;
     return row;
   }
   function validateReceipt(r) {
     if (!String(r.vendor || "").trim()) throw new Error("Add the vendor.");
     if (!(Number(r.amount) !== 0 && !isNaN(Number(r.amount)))) throw new Error("Add the amount.");
     if (!r.purchase_date) throw new Error("Pick the date.");
-    if (!r.cost_type) throw new Error("Choose Billable, Estimated job or Overhead.");
+    if (!r.cost_type) throw new Error("Choose a client or Field/Office Supplies.");
     if (r.cost_type !== "overhead" && !r.client_id) throw new Error("Choose the client.");
+    if (!String(r.notes || "").trim()) throw new Error("Add the reason for the purchase.");
     if (r.card_last4 && !/^\d{4}$/.test(r.card_last4)) throw new Error("Card: use the last 4 digits.");
   }
   const fileExt = (file) => { const m = /\.([a-z0-9]+)$/i.exec(file.name || ""); return m ? m[1].toLowerCase() : file.type === "application/pdf" ? "pdf" : "jpg"; };
@@ -393,10 +395,14 @@
       },
       async receiptSettings() {
         const row = await check(await sb.from("receipt_settings").select("*").eq("id", 1).maybeSingle());
-        return row || { notify_to: [] };
+        return row || { notify_to: [], digest_on: true, notify_each: false, cards: [] };
       },
       async saveReceiptSettings(s) {
-        await check(await sb.from("receipt_settings").upsert({ id: 1, notify_to: s.notify_to, updated_at: new Date().toISOString() }));
+        await check(await sb.from("receipt_settings").update({ notify_to: s.notify_to, digest_on: !!s.digest_on, notify_each: !!s.notify_each, cards: s.cards, updated_at: new Date().toISOString() }).eq("id", 1));
+      },
+      // The company cards to pick from (everyone can see these)
+      async receiptCards() {
+        try { return (await check(await sb.rpc("receipt_cards"))) || []; } catch (e) { return []; }
       },
       // Emails the new receipt or bill to the people on the Receipts settings (supabase/functions/receipt-notify)
       async notifyReceipt(id, warnings) {
@@ -465,22 +471,22 @@
       const day = (n) => { const x = new Date(); x.setDate(x.getDate() - n); return iso(x); };
       const c = (i) => (d.clients[i] ? d.clients[i].id : null);
       const at = (n) => new Date(Date.now() - n * 3600000).toISOString();
-      const base = { kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
+      const base = { kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, card_name: null, reimbursable: false, reimbursed_at: null, reimbursed_by: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
         status: "to_review", qb_entered_at: null, qb_entered_by: null, billed_at: null, billed_by: null, duplicate_of: null, cleared_matches: [], admin_note: null };
       const receipts = [
-        { ...base, id: uid(), user_id: "u-robbie", vendor: "The Home Depot #6512", amount: 84.12, purchase_date: day(3), paid_with: "card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch and stakes for the front beds", created_at: at(70), updated_at: at(70) },
-        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Home Depot", amount: 84.12, purchase_date: day(2), paid_with: "card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch", created_at: at(40), updated_at: at(40) },
-        { ...base, id: uid(), user_id: "u-robbie", vendor: "Armstrong Garden Centers", amount: 212.40, purchase_date: day(6), paid_with: "card", card_last4: "1356", ref_number: "40418", cost_type: "estimated", client_id: c(1), notes: "Fall annuals, inclusive bed bid", status: "entered", qb_entered_at: day(4), qb_entered_by: "u-kasey", created_at: at(140), updated_at: at(96) },
-        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Arco", amount: 61.35, purchase_date: day(1), paid_with: "personal", card_last4: null, cost_type: "overhead", client_id: null, notes: "Truck fuel", created_at: at(20), updated_at: at(20) },
+        { ...base, id: uid(), user_id: "u-robbie", vendor: "The Home Depot #6512", amount: 84.12, purchase_date: day(3), paid_with: "card", card_name: "Stephanie's card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch and stakes for the front beds", created_at: at(70), updated_at: at(70) },
+        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Home Depot", amount: 84.12, purchase_date: day(2), paid_with: "card", card_name: "Stephanie's card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch", created_at: at(40), updated_at: at(40) },
+        { ...base, id: uid(), user_id: "u-robbie", vendor: "Armstrong Garden Centers", amount: 212.40, purchase_date: day(6), paid_with: "card", card_name: "Kasey's card", card_last4: null, ref_number: "40418", cost_type: "estimated", client_id: c(1), notes: "Fall annuals, inclusive bed bid", status: "entered", qb_entered_at: day(4), qb_entered_by: "u-kasey", created_at: at(140), updated_at: at(96) },
+        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Arco", amount: 61.35, purchase_date: day(1), paid_with: "personal", card_last4: null, reimbursable: true, cost_type: "overhead", client_id: null, notes: "Truck fuel", created_at: at(20), updated_at: at(20) },
         { ...base, id: uid(), user_id: "u-kasey", kind: "bill", vendor: "American Tree and Plant Solutions", amount: 450, purchase_date: day(5), due_date: day(-25), paid_with: "account", card_last4: null, ref_number: "1159", cost_type: "billable", client_id: c(8), notes: "Deep root feeding", created_at: at(110), updated_at: at(110) },
       ];
-      return { receipts, receiptFiles: {}, receiptHistory: [], receiptSettings: { notify_to: ["krista@example.com"] } };
+      return { receipts, receiptFiles: {}, receiptHistory: [], receiptSettings: { notify_to: ["krista@example.com"], digest_on: true, notify_each: false, cards: [{ name: "Stephanie's card", last4: "1356" }, { name: "Kasey's card", last4: "" }] } };
     }
 
     let db;
     try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) { db = null; }
     if (!db) db = seed();
-    if (!db.receipts) Object.assign(db, seedReceipts(db)); // demo data saved before receipts existed
+    if (!db.receipts || !(db.receiptSettings && db.receiptSettings.cards)) Object.assign(db, seedReceipts(db)); // demo data saved before receipts (or cards) existed
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* ignore */ } };
     save();
     const nextId = () => ++db.nextId;
@@ -507,6 +513,8 @@
       if (x.status !== "entered") { x.qb_entered_at = null; x.qb_entered_by = null; }
       if (x.billed_at && (!old || !old.billed_at)) x.billed_by = currentId;
       if (!x.billed_at) x.billed_by = null;
+      if (x.reimbursed_at && (!old || !old.reimbursed_at)) x.reimbursed_by = currentId;
+      if (!x.reimbursed_at) x.reimbursed_by = null;
       if (x.status !== "duplicate") x.duplicate_of = null;
       if (x.cost_type === "overhead") x.client_id = null;
     }
@@ -794,12 +802,12 @@
           return x.id;
         }
         const x = {
-          id: uid(), user_id: currentId, kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, card_last4: null,
+          id: uid(), user_id: currentId, kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, card_name: null, card_last4: null, reimbursable: false, reimbursed_at: null,
           photo_path: null, photo_name: null, photo_type: null, photo_hash: null, status: "to_review", qb_entered_at: null, qb_entered_by: null,
           billed_at: null, billed_by: null, duplicate_of: null, cleared_matches: [], admin_note: null, ...row,
           created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
         };
-        if (!isAdmin()) Object.assign(x, { user_id: currentId, status: "to_review", qb_entered_at: null, billed_at: null });
+        if (!isAdmin()) Object.assign(x, { user_id: currentId, status: "to_review", qb_entered_at: null, billed_at: null, reimbursed_at: null });
         receiptRules(x, null);
         db.receipts.push(x);
         logReceipt(x.id, "insert", null, x);
@@ -830,11 +838,14 @@
         return db.receiptHistory.filter((h) => h.receipt_id === id);
       },
       async receiptSettings() {
-        return { notify_to: db.receiptSettings.notify_to.slice() };
+        return JSON.parse(JSON.stringify(db.receiptSettings));
       },
       async saveReceiptSettings(s) {
         if (!isAdmin()) throw new Error(friendlyError({ message: "permission denied" }));
-        db.receiptSettings.notify_to = s.notify_to.slice(); save();
+        Object.assign(db.receiptSettings, { notify_to: s.notify_to.slice(), digest_on: !!s.digest_on, notify_each: !!s.notify_each, cards: JSON.parse(JSON.stringify(s.cards)) }); save();
+      },
+      async receiptCards() {
+        return JSON.parse(JSON.stringify(db.receiptSettings.cards || []));
       },
       async notifyReceipt() {
         return { ok: true, demo: true }; // demo mode doesn't send email

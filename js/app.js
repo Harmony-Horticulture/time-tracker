@@ -275,8 +275,21 @@
     // Links from the other app can open a page directly, like time-tracker/#people
     const m = location.hash.match(/^#([a-z]+)$/);
     if (m && navItems().some((i) => i.id === m[1])) { state.view = m[1]; history.replaceState(null, "", location.pathname + location.search); }
+    // From the receipts email: #receipt=<id>, or #receipt=<id>&complete=1 for its Mark complete button
+    const rm = location.hash.match(/^#receipt=([0-9a-f-]{36})(&complete=1)?$/i);
+    if (rm) { history.replaceState(null, "", location.pathname + location.search); state.view = "receipts"; }
     go(state.view);
+    if (rm && isAdmin()) openReceiptFromLink(rm[1], !!rm[2]);
   }
+  // A receipt link opened while the app is already open in this tab
+  window.addEventListener("hashchange", () => {
+    const rm = location.hash.match(/^#receipt=([0-9a-f-]{36})(&complete=1)?$/i);
+    if (!rm || !state.me || $("#appView").classList.contains("hidden")) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    if (!isAdmin()) return;
+    go("receipts");
+    openReceiptFromLink(rm[1], !!rm[2]);
+  });
 
   // =====================================================================
   // Log time (TT-03 to TT-08, TT-13 to TT-15)
@@ -1462,23 +1475,27 @@
   // email settings (admins). Nothing here goes to QuickBooks: admins key it
   // in themselves and mark it "Entered in QuickBooks".
   // =====================================================================
+  // For a client purchase: does it go on their invoice, or is it part of a fixed-price job?
   const RC_TYPES = [
     ["billable", "Billable", "Goes on the client's invoice"],
     ["estimated", "Estimated job", "Fixed-price job, like an inclusive bed or rose bid"],
-    ["overhead", "Overhead", "Not for one client: fuel, water, supplies, dues"],
   ];
-  const rcTypeLabel = (t) => (RC_TYPES.find((x) => x[0] === t) || [t, t])[1];
-  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Bill to pay" };
-  const RC_STATUS = { to_review: ["To review", "pending"], entered: ["Entered in QuickBooks", "approved"], duplicate: ["Set aside: duplicate", "sent"] };
+  const RC_ALL_TYPES = RC_TYPES.concat([["overhead", "Field/Office Supplies", ""]]);
+  const rcTypeLabel = (t) => (RC_ALL_TYPES.find((x) => x[0] === t) || [t, t])[1];
+  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Invoice to pay" };
+  const paidText = (r) => (r.paid_with === "card" ? `${r.card_name || "Company card"}${r.card_last4 ? " " + r.card_last4 : ""}` : RC_PAID[r.paid_with] || r.paid_with);
+  const kindLabel = (r) => (r.kind === "bill" ? "Invoice" : "Receipt");
+  const RC_STATUS = { to_review: ["To review", "pending"], entered: ["Complete: in QuickBooks", "approved"], duplicate: ["Set aside: duplicate", "sent"] };
   const rcStatusBadge = (r) => { const [l, c] = RC_STATUS[r.status] || [r.status, "sent"]; return `<span class="badge ${c}">${esc(l)}</span>`; };
   const signedMoney = (n) => (n < 0 ? "−" : "") + money(Math.abs(n));
   const shortDate = (s) => (s ? niceDate(s, { month: "short", day: "numeric" }) : "");
   const LAST_CARD_KEY = "hh_last_card";
-  const lastCard = () => { try { return localStorage.getItem(LAST_CARD_KEY) || ""; } catch (e) { return ""; } };
+  // The card someone used last, so their own card is picked for them next time
+  const lastCard = () => { try { const v = JSON.parse(localStorage.getItem(LAST_CARD_KEY)); return v && typeof v === "object" ? { name: v.name || null, last4: v.last4 || null } : { name: null, last4: null }; } catch (e) { return { name: null, last4: null }; } };
 
   function blankReceipt() {
     return {
-      id: null, kind: "receipt", vendor: "", amount: "", isReturn: false, purchase_date: today(), due_date: "", paid_with: "card", card_last4: lastCard(),
+      id: null, kind: "receipt", vendor: "", amount: "", isReturn: false, purchase_date: today(), due_date: "", paid_with: "card", card_name: lastCard().name, card_last4: lastCard().last4, reimbursable: false, forWhat: "",
       ref_number: "", cost_type: "", client_id: null, property: "", notes: "", file: null, previewUrl: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
     };
   }
@@ -1488,10 +1505,10 @@
     if (!state.rc) state.rc = { tab: isAdmin() ? "queue" : "send", form: null, queue: { status: "to_review", type: "", userId: "", clientId: "", from: "", to: "", dupsOnly: false }, all: null };
     const rc = state.rc;
     const tabs = [["send", rc.form && rc.form.id ? "Edit receipt" : "Send one in"], ["mine", "My receipts"]];
-    if (isAdmin()) tabs.push(["queue", "Review queue"], ["reports", "Reports"], ["settings", "Email settings"]);
+    if (isAdmin()) tabs.push(["queue", "Review queue"], ["reports", "Reports"], ["settings", "Settings"]);
     if (!tabs.some((t) => t[0] === rc.tab)) rc.tab = "send";
     el.innerHTML = `
-      <div class="page-head"><div><p class="eyebrow">${isAdmin() ? "Receipts and vendor bills · nothing goes to QuickBooks from here" : "Every receipt in within 24 hours"}</p><h1>Receipts</h1></div></div>
+      <div class="page-head"><div><p class="eyebrow">${isAdmin() ? "Receipts and invoices · nothing goes to QuickBooks from here" : "Every receipt in within 24 hours"}</p><h1>Receipts</h1></div></div>
       <div class="tabs">${tabs.map(([id, label]) => `<button type="button" data-rctab="${id}" class="${rc.tab === id ? "active" : ""}">${esc(label)}</button>`).join("")}</div>
       <div id="rcBody"></div>`;
     $$("[data-rctab]", el).forEach((b) => (b.onclick = () => { rc.tab = b.dataset.rctab; renderReceipts(); }));
@@ -1504,59 +1521,83 @@
   }
 
   // ---------- send one in ----------
+  // Which "Paid with" choice a receipt matches: "card:0", "card:other", "personal" or "account"
+  function paidKey(f, cards) {
+    if (f.paid_with !== "card") return f.paid_with;
+    if (f.otherCard) return "card:other";
+    const i = cards.findIndex((c) => (c.name || "") === (f.card_name || "") && (!c.last4 || !f.card_last4 || c.last4 === f.card_last4));
+    if (i >= 0) return "card:" + i;
+    return f.card_name || f.card_last4 ? "card:other" : cards.length ? "card:0" : "card:other";
+  }
   function renderReceiptForm(body) {
     const rc = state.rc;
     if (!rc.form) rc.form = blankReceipt();
     const f = rc.form;
+    if (!rc.cards) { S.receiptCards().then((c) => { rc.cards = c || []; if (state.view === "receipts" && rc.tab === "send") renderReceiptForm(body); }); rc.cards = []; }
+    const cards = rc.cards;
     const isBill = f.kind === "bill";
     const client = clientById(f.client_id);
+    const forWhat = f.cost_type === "overhead" ? "supplies" : f.cost_type ? "client" : f.forWhat || "";
     const hasMic = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
     const fileLabel = f.file ? f.file.name : f.photo_name || (f.photo_path ? "Photo added" : "");
     const isPdf = (f.file ? f.file.type : f.photo_type) === "application/pdf";
+    const pk = paidKey(f, cards);
+    const cardLabel = (c) => `${c.name || "Company card"}${c.last4 ? " (" + c.last4 + ")" : ""}`;
     body.innerHTML = `
       <div class="card">
-        ${f.id ? `<p class="small muted" style="margin-top:0">Editing a receipt you sent in. Saving won't email the office again.</p>` : `<p class="small muted" style="margin-top:0">Send in every receipt and vendor bill here, billable or not. Take a photo of the whole receipt, flat and in good light, or add the PDF the vendor emailed.</p>`}
-        <div class="tabs" role="radiogroup" aria-label="Receipt or bill">
+        ${f.id ? `<p class="small muted" style="margin-top:0">Editing a receipt you sent in.</p>` : `<p class="small muted" style="margin-top:0">Send in every receipt and invoice here. Take a photo of the whole receipt, flat and in good light, or add a scan or the PDF the vendor emailed. Your name and the time are added for you.</p>`}
+        <div class="tabs" role="radiogroup" aria-label="Receipt or invoice">
           <button type="button" data-kind="receipt" class="${!isBill ? "active" : ""}" role="radio" aria-checked="${!isBill}">Receipt</button>
-          <button type="button" data-kind="bill" class="${isBill ? "active" : ""}" role="radio" aria-checked="${isBill}">Vendor bill</button>
+          <button type="button" data-kind="bill" class="${isBill ? "active" : ""}" role="radio" aria-checked="${isBill}">Invoice</button>
         </div>
-        <div class="field"><label for="rcFile">Photo or PDF</label>
+        <div class="field"><label for="rcFile">Photo, scan or PDF</label>
           <input type="file" id="rcFile" accept="image/*,application/pdf">
-          <div id="rcPreview" class="rc-preview">${f.previewUrl && !isPdf ? `<img src="${esc(f.previewUrl)}" alt="Receipt photo">` : ""}${fileLabel ? `<span class="small muted">${esc(fileLabel)}${f.id && !f.file ? " (choose a new file to replace it)" : ""}</span>` : `<span class="small muted">No photo yet. If you don't have the receipt, send the details now and add it when you do.</span>`}</div>
+          <div id="rcPreview" class="rc-preview">${f.previewUrl && !isPdf ? `<img src="${esc(f.previewUrl)}" alt="Receipt photo">` : ""}${fileLabel ? `<span class="small muted">${esc(fileLabel)}${f.id && !f.file ? " (choose a new file to replace it)" : ""}</span>` : `<span class="small muted">On a phone you can take a photo or pick a file. If you don't have the receipt yet, send the details now and add it when you do.</span>`}</div>
         </div>
         <div class="grid2">
           <div class="field"><label for="rcVendor">Vendor <span class="req">*</span></label>
             <input id="rcVendor" list="rcVendorList" value="${esc(f.vendor)}" placeholder="Home Depot, Armstrong…" autocomplete="off">
             <datalist id="rcVendorList"></datalist></div>
-          <div class="field"><label for="rcAmount">${isBill ? "Bill total" : "Total"} ($) <span class="req">*</span></label>
+          <div class="field"><label for="rcAmount">Total ($) <span class="req">*</span></label>
             <input id="rcAmount" type="number" step="0.01" min="0" inputmode="decimal" value="${esc(f.amount)}" placeholder="0.00">
             <label class="check small" style="margin-top:6px"><input type="checkbox" id="rcReturn" ${f.isReturn ? "checked" : ""}> This is a return or credit</label></div>
         </div>
         <div class="grid2">
-          <div class="field"><label for="rcDate">${isBill ? "Bill date" : "Date of purchase"} <span class="req">*</span></label><input id="rcDate" type="date" value="${esc(f.purchase_date)}"></div>
-          ${isBill ? `<div class="field"><label for="rcDue">Due date</label><input id="rcDue" type="date" value="${esc(f.due_date || "")}"></div>` :
-            `<div class="field"><label for="rcRef">Receipt or order number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="Optional"></div>`}
+          <div class="field"><label for="rcDate">Date of purchase <span class="req">*</span></label><input id="rcDate" type="date" value="${esc(f.purchase_date)}">
+            <div class="hint">Change it if the ${isBill ? "invoice" : "receipt"} is from an earlier day.</div></div>
+          <div class="field"><label for="rcRef">${isBill ? "Invoice number" : "Receipt or order number"}</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="Optional"></div>
         </div>
         <div class="grid2">
-          <div class="field"><label for="rcPaid">Paid with</label>
-            <select id="rcPaid">${Object.entries(RC_PAID).filter(([k]) => isBill || k !== "account").map(([k, l]) => `<option value="${k}" ${f.paid_with === k ? "selected" : ""}>${esc(k === "personal" ? "Paid personally (reimburse me)" : k === "account" ? "Not paid yet (bill to pay)" : l)}</option>`).join("")}</select></div>
-          ${f.paid_with === "card" ? `<div class="field"><label for="rcCard">Card, last 4 digits</label><input id="rcCard" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${esc(f.card_last4 || "")}" placeholder="1356"></div>` :
-            isBill ? `<div class="field"><label for="rcRef">Invoice number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="From the bill"></div>` : "<div></div>"}
+          <div class="field"><label for="rcPaid">Paid with <span class="req">*</span></label>
+            <select id="rcPaid">
+              ${cards.map((c, i) => `<option value="card:${i}" ${pk === "card:" + i ? "selected" : ""}>${esc(cardLabel(c))}</option>`).join("")}
+              <option value="card:other" ${pk === "card:other" ? "selected" : ""}>Another company card</option>
+              <option value="personal" ${pk === "personal" ? "selected" : ""}>I paid myself</option>
+              ${isBill ? `<option value="account" ${pk === "account" ? "selected" : ""}>Not paid yet (invoice to pay)</option>` : ""}
+            </select></div>
+          ${pk === "card:other" ? `<div class="field"><label for="rcCard">Card, last 4 digits</label><input id="rcCard" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${esc(f.card_last4 || "")}"></div>` :
+            isBill && pk === "account" ? `<div class="field"><label for="rcDue">Due date</label><input id="rcDue" type="date" value="${esc(f.due_date || "")}"></div>` : "<div></div>"}
         </div>
-        ${isBill && f.paid_with === "card" ? `<div class="field"><label for="rcRef">Invoice number</label><input id="rcRef" value="${esc(f.ref_number)}" placeholder="From the bill"></div>` : ""}
-        <div class="field"><label>Type <span class="req">*</span></label>
-          <div class="rc-types" role="radiogroup">${RC_TYPES.map(([v, l, h]) => `<label class="rc-type ${f.cost_type === v ? "active" : ""}"><input type="radio" name="rcType" value="${v}" ${f.cost_type === v ? "checked" : ""}><strong>${esc(l)}</strong><span class="small muted">${esc(h)}</span></label>`).join("")}</div>
+        <div class="field"><label class="check"><input type="checkbox" id="rcReimb" ${f.reimbursable ? "checked" : ""}> Reimbursable: pay me back for this</label></div>
+        <div class="field"><label>What's it for? <span class="req">*</span></label>
+          <div class="rc-types two" role="radiogroup">
+            <label class="rc-type ${forWhat === "client" ? "active" : ""}"><input type="radio" name="rcFor" value="client" ${forWhat === "client" ? "checked" : ""}><strong>A client</strong><span class="small muted">Materials, plants or services for one client</span></label>
+            <label class="rc-type ${forWhat === "supplies" ? "active" : ""}"><input type="radio" name="rcFor" value="supplies" ${forWhat === "supplies" ? "checked" : ""}><strong>Field/Office Supplies</strong><span class="small muted">Not for one client: fuel, water, tools, office</span></label>
+          </div>
         </div>
-        ${f.cost_type === "overhead" ? "" : `
+        ${forWhat === "client" ? `
         <div class="grid2">
           <div class="field"><label for="rcClient">Client <span class="req">*</span></label>
-            <input id="rcClient" list="rcClientList" value="${esc(client ? client.name : "")}" placeholder="Start typing the client's name" autocomplete="off">
+            <input id="rcClient" list="rcClientList" value="${esc(client ? client.name : f.clientTyped || "")}" placeholder="Start typing the client's name" autocomplete="off">
             <datalist id="rcClientList">${state.lists.clients.filter((c) => c.active).map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
           <div class="field"><label for="rcProperty">Property</label>
             <input id="rcProperty" list="rcPropList" value="${esc(f.property || "")}" placeholder="Optional">
             <datalist id="rcPropList">${(client ? client.properties || [] : []).map((p) => `<option value="${esc(p)}">`).join("")}</datalist></div>
-        </div>`}
-        <div class="field"><label for="rcNotes">What it was for</label>
+        </div>
+        <div class="field"><label>Billing <span class="req">*</span></label>
+          <div class="rc-types two" role="radiogroup">${RC_TYPES.map(([v, l, h]) => `<label class="rc-type ${f.cost_type === v ? "active" : ""}"><input type="radio" name="rcType" value="${v}" ${f.cost_type === v ? "checked" : ""}><strong>${esc(l)}</strong><span class="small muted">${esc(h)}</span></label>`).join("")}</div>
+        </div>` : ""}
+        <div class="field"><label for="rcNotes">Reason for the purchase <span class="req">*</span></label>
           <div class="with-mic">
             <textarea id="rcNotes" maxlength="500" placeholder="Mulch and stakes for the front beds">${esc(f.notes)}</textarea>
             ${hasMic ? `<button type="button" class="mic" id="rcMic" title="Dictate" aria-label="Dictate">🎤</button>` : ""}
@@ -1581,12 +1622,17 @@
     $$("[data-kind]", body).forEach((b) => (b.onclick = () => {
       readReceiptForm();
       f.kind = b.dataset.kind;
-      if (f.kind === "bill" && f.paid_with === "card" && !f.id) f.paid_with = "account";
-      if (f.kind === "receipt" && f.paid_with === "account") f.paid_with = "card";
+      if (f.kind === "receipt" && f.paid_with === "account") { f.paid_with = "card"; f.card_name = cards[0] ? cards[0].name : null; f.card_last4 = cards[0] ? cards[0].last4 || null : null; }
       renderReceiptForm(body);
     }));
-    $("#rcPaid").onchange = redraw;
-    $$('input[name="rcType"]', body).forEach((r) => (r.onchange = redraw));
+    $("#rcPaid").onchange = () => {
+      const was = f.paid_with;
+      readReceiptForm();
+      if (f.paid_with === "personal" && was !== "personal") f.reimbursable = true; // paid themselves: usually to be paid back
+      if (f.paid_with !== "personal" && was === "personal") f.reimbursable = false;
+      renderReceiptForm(body);
+    };
+    $$('input[name="rcType"], input[name="rcFor"]', body).forEach((r) => (r.onchange = redraw));
     const cl = $("#rcClient");
     if (cl) cl.onchange = () => {
       const v = cl.value.trim().toLowerCase();
@@ -1621,16 +1667,28 @@
   function readReceiptForm() {
     const f = state.rc && state.rc.form;
     if (!f || !$("#rcVendor")) return;
+    const cards = state.rc.cards || [];
     f.vendor = $("#rcVendor").value;
     f.amount = $("#rcAmount").value;
     f.isReturn = $("#rcReturn").checked;
     f.purchase_date = $("#rcDate").value;
     if ($("#rcDue")) f.due_date = $("#rcDue").value;
-    if ($("#rcRef")) f.ref_number = $("#rcRef").value;
-    f.paid_with = $("#rcPaid").value;
-    if ($("#rcCard")) f.card_last4 = $("#rcCard").value.trim();
-    const t = $('input[name="rcType"]:checked');
-    f.cost_type = t ? t.value : "";
+    f.ref_number = $("#rcRef").value;
+    const pv = $("#rcPaid").value;
+    if (pv.startsWith("card:")) {
+      f.paid_with = "card";
+      const c = cards[Number(pv.slice(5))];
+      if (c) { f.card_name = c.name || null; f.card_last4 = c.last4 || null; f.otherCard = false; }
+      else { f.card_name = null; f.card_last4 = $("#rcCard") ? $("#rcCard").value.trim() : ""; f.otherCard = true; }
+    } else { f.paid_with = pv; f.card_name = null; f.card_last4 = null; f.otherCard = false; }
+    f.reimbursable = $("#rcReimb").checked;
+    const fw = $('input[name="rcFor"]:checked');
+    f.forWhat = fw ? fw.value : "";
+    if (f.forWhat === "supplies") f.cost_type = "overhead";
+    else if (f.forWhat === "client") {
+      const t = $('input[name="rcType"]:checked');
+      f.cost_type = t ? t.value : f.cost_type === "overhead" ? "" : f.cost_type;
+    } else f.cost_type = "";
     if ($("#rcClient")) {
       const v = $("#rcClient").value.trim().toLowerCase();
       const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
@@ -1677,9 +1735,11 @@
     if (!f.vendor.trim()) problems.push("Add the vendor.");
     if (!(Number(f.amount) > 0)) problems.push("Add the total.");
     if (!f.purchase_date) problems.push("Pick the date.");
-    if (!f.cost_type) problems.push("Choose Billable, Estimated job or Overhead.");
-    if (f.cost_type && f.cost_type !== "overhead" && !f.client_id) problems.push(f.clientTyped ? `No client called "${f.clientTyped}". Pick one from the list.` : "Choose the client.");
+    if (!f.forWhat && !f.cost_type) problems.push("Choose a client or Field/Office Supplies.");
+    if (f.forWhat === "client" && !f.client_id) problems.push(f.clientTyped ? `No client called "${f.clientTyped}". Pick one from the list.` : "Choose the client.");
+    if (f.forWhat === "client" && !f.cost_type) problems.push("Choose Billable or Estimated job.");
     if (f.paid_with === "card" && f.card_last4 && !/^\d{4}$/.test(f.card_last4)) problems.push("Card: use the last 4 digits.");
+    if (!String(f.notes || "").trim()) problems.push("Add the reason for the purchase.");
     if (problems.length) { err.textContent = problems.join(" "); return; }
     const days = (parseISO(today()) - parseISO(f.purchase_date)) / 86400000;
     if (days < 0 && !(await confirmBox("Future date?", `This is dated ${niceDate(f.purchase_date)}, which is in the future. Send it anyway?`, "Send anyway"))) return;
@@ -1690,8 +1750,9 @@
       const amount = (f.isReturn ? -1 : 1) * Math.abs(Number(f.amount));
       const hash = f.file ? await fileHash(f.file) : f.photo_hash;
       const row = {
-        id: f.id || undefined, kind: f.kind, vendor: f.vendor.trim(), amount, purchase_date: f.purchase_date, due_date: f.kind === "bill" ? f.due_date || null : null,
-        paid_with: f.paid_with, card_last4: f.paid_with === "card" ? f.card_last4 || null : null, ref_number: (f.ref_number || "").trim() || null,
+        id: f.id || undefined, kind: f.kind, vendor: f.vendor.trim(), amount, purchase_date: f.purchase_date, due_date: f.kind === "bill" && f.paid_with === "account" ? f.due_date || null : null,
+        paid_with: f.paid_with, card_name: f.paid_with === "card" ? f.card_name || null : null, card_last4: f.paid_with === "card" ? f.card_last4 || null : null,
+        reimbursable: !!f.reimbursable, ref_number: (f.ref_number || "").trim() || null,
         cost_type: f.cost_type, client_id: f.cost_type === "overhead" ? null : f.client_id, property: f.cost_type === "overhead" ? null : (f.property || "").trim() || null,
         notes: (f.notes || "").trim() || null, photo_hash: hash || null,
       };
@@ -1721,7 +1782,7 @@
       const wasEditing = !!f.id;
       const id = await S.saveReceipt(row, isAdmin());
       if (wasEditing && f.file && f.photo_path && f.photo_path !== row.photo_path) { /* old file is kept for the record */ }
-      try { if (row.card_last4) localStorage.setItem(LAST_CARD_KEY, row.card_last4); } catch (e) { /* ignore */ }
+      try { if (row.paid_with === "card") localStorage.setItem(LAST_CARD_KEY, JSON.stringify({ name: row.card_name, last4: row.card_last4 })); } catch (e) { /* ignore */ }
       if (f.previewUrl && f.previewUrl.startsWith("blob:")) URL.revokeObjectURL(f.previewUrl);
       state.rc.form = blankReceipt();
       state.rc.all = null;
@@ -1743,8 +1804,8 @@
   function editReceipt(r, returnTab) {
     state.rc.form = {
       ...blankReceipt(), id: r.id, kind: r.kind, vendor: r.vendor, amount: Math.abs(r.amount).toFixed(2), isReturn: r.amount < 0,
-      purchase_date: r.purchase_date, due_date: r.due_date || "", paid_with: r.paid_with, card_last4: r.card_last4 || "", ref_number: r.ref_number || "",
-      cost_type: r.cost_type, client_id: r.client_id, property: r.property || "", notes: r.notes || "",
+      purchase_date: r.purchase_date, due_date: r.due_date || "", paid_with: r.paid_with, card_name: r.card_name, card_last4: r.card_last4 || "", ref_number: r.ref_number || "",
+      reimbursable: !!r.reimbursable, forWhat: r.cost_type === "overhead" ? "supplies" : "client", cost_type: r.cost_type, client_id: r.client_id, property: r.property || "", notes: r.notes || "",
       photo_path: r.photo_path, photo_name: r.photo_name, photo_type: r.photo_type, photo_hash: r.photo_hash,
     };
     state.rc.tab = "send";
@@ -1756,9 +1817,9 @@
     const flags = opts.flags || [];
     return `<div class="entry">
       <div style="min-width:0">
-        <div class="title">${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Bill</span>' : ""} ${rcStatusBadge(r)}${flags.length ? ' <span class="badge oneoff">Possible duplicate</span>' : ""}</div>
-        <div class="desc">${esc(r.cost_type === "overhead" ? "Overhead" : r.client_name)} · ${esc(rcTypeLabel(r.cost_type))}${r.notes ? ` · ${esc(r.notes)}` : ""}</div>
-        <div class="meta">${[shortDate(r.purchase_date), RC_PAID[r.paid_with] + (r.card_last4 ? " " + r.card_last4 : ""), r.ref_number ? "#" + r.ref_number : "", opts.showPerson ? r.person_name : "", r.photo_path ? "" : "No photo"].filter(Boolean).map(esc).join(" · ")}</div>
+        <div class="title">${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Invoice</span>' : ""} ${rcStatusBadge(r)}${r.reimbursable ? ` <span class="badge ${r.reimbursed_at ? "approved" : "new"}">${r.reimbursed_at ? "Reimbursed" : "Reimbursable"}</span>` : ""}${flags.length ? ' <span class="badge oneoff">Possible duplicate</span>' : ""}</div>
+        <div class="desc">${r.cost_type === "overhead" ? "Field/Office Supplies" : `${esc(r.client_name)} · ${esc(rcTypeLabel(r.cost_type))}`}${r.notes ? ` · ${esc(r.notes)}` : ""}</div>
+        <div class="meta">${[shortDate(r.purchase_date), paidText(r), r.ref_number ? "#" + r.ref_number : "", `Sent in ${new Date(r.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`, opts.showPerson ? r.person_name : "", r.photo_path ? "" : "No photo"].filter(Boolean).map(esc).join(" · ")}</div>
         ${opts.actions ? `<div class="btn-row" style="margin-top:6px">${r.photo_path ? `<button type="button" class="ghost small" data-rview="${esc(r.id)}">View photo</button>` : ""}${r.status === "to_review" || isAdmin() ? `<button type="button" class="secondary small" data-redit="${esc(r.id)}">Edit</button><button type="button" class="danger small" data-rdel="${esc(r.id)}">Delete</button>` : `<span class="small muted">Already handled by the office. Ask an admin if it needs changing.</span>`}</div>` : ""}
       </div>
       <div class="hrs">${signedMoney(r.amount)}</div>
@@ -1818,9 +1879,9 @@
       <div class="card">
         <div class="grid4">
           <div class="field"><label for="rqStatus">Status</label>
-            <select id="rqStatus">${[["to_review", "To review"], ["entered", "Entered in QuickBooks"], ["duplicate", "Set aside as duplicates"], ["", "All"]].map(([v, l]) => `<option value="${v}" ${q.status === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+            <select id="rqStatus">${[["to_review", "To review"], ["entered", "Complete"], ["duplicate", "Set aside as duplicates"], ["", "All"]].map(([v, l]) => `<option value="${v}" ${q.status === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
           <div class="field"><label for="rqType">Type</label>
-            <select id="rqType"><option value="">All types</option>${RC_TYPES.map(([v, l]) => `<option value="${v}" ${q.type === v ? "selected" : ""}>${l}</option>`).join("")}<option value="bills" ${q.type === "bills" ? "selected" : ""}>Vendor bills only</option><option value="unbilled" ${q.type === "unbilled" ? "selected" : ""}>Billable, not billed yet</option></select></div>
+            <select id="rqType"><option value="">All types</option>${RC_ALL_TYPES.map(([v, l]) => `<option value="${v}" ${q.type === v ? "selected" : ""}>${l}</option>`).join("")}<option value="bills" ${q.type === "bills" ? "selected" : ""}>Invoices only</option><option value="unbilled" ${q.type === "unbilled" ? "selected" : ""}>Billable, not billed yet</option><option value="reimb" ${q.type === "reimb" ? "selected" : ""}>Reimbursable, not paid back</option></select></div>
           <div class="field"><label for="rqPerson">Sent in by</label>
             <select id="rqPerson"><option value="">Everyone</option>${state.profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === q.userId ? "selected" : ""}>${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
           <div class="field"><label for="rqClient">Client</label>
@@ -1836,9 +1897,11 @@
       <div class="stat-row" id="rqStats"></div>
       <div class="card">
         <div class="btn-row" style="margin-bottom:12px">
-          <button type="button" id="rqEntered">Mark entered in QuickBooks</button>
+          <button type="button" id="rqEntered">Mark complete</button>
           <button type="button" class="secondary" id="rqBilled">Mark billed to client</button>
+          <button type="button" class="secondary" id="rqReimb">Mark reimbursed</button>
           <span style="flex:1"></span>
+          <button type="button" class="secondary" id="rqPhotos">Download photos</button>
           <button type="button" class="secondary" id="rqDownload">Download this list</button>
         </div>
         <div class="table-wrap" id="rqTable"><p class="muted">Loading…</p></div>
@@ -1864,7 +1927,7 @@
     const flagsOf = (r) => dups.byId[r.id] || [];
     let rows = all.filter((r) =>
       (!q.status || r.status === q.status) &&
-      (!q.type || (q.type === "bills" ? r.kind === "bill" : q.type === "unbilled" ? r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate" : r.cost_type === q.type)) &&
+      (!q.type || (q.type === "bills" ? r.kind === "bill" : q.type === "unbilled" ? r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate" : q.type === "reimb" ? r.reimbursable && !r.reimbursed_at && r.status !== "duplicate" : r.cost_type === q.type)) &&
       (!q.userId || r.user_id === q.userId) &&
       (!q.clientId || r.client_id === Number(q.clientId)) &&
       (!q.from || r.purchase_date >= q.from) && (!q.to || r.purchase_date <= q.to) &&
@@ -1889,12 +1952,12 @@
           return `<tr>
           <td><input type="checkbox" class="rqSel" value="${esc(r.id)}" aria-label="Select receipt"></td>
           <td style="white-space:nowrap">${esc(shortDate(r.purchase_date))}</td>
-          <td>${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Bill</span>' : ""}${r.ref_number ? `<div class="small muted">#${esc(r.ref_number)}</div>` : ""}</td>
+          <td>${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Invoice</span>' : ""}${r.ref_number ? `<div class="small muted">#${esc(r.ref_number)}</div>` : ""}<div class="small muted">${esc(r.notes || "")}</div></td>
           <td class="num" style="white-space:nowrap">${esc(signedMoney(r.amount))}</td>
-          <td>${r.cost_type === "overhead" ? '<span class="muted">Overhead</span>' : esc(r.client_name)}${r.property && r.property !== r.client_name ? `<div class="small muted">${esc(r.property)}</div>` : ""}</td>
-          <td>${esc(rcTypeLabel(r.cost_type))}${r.billed_at ? `<div class="small muted">Billed ${esc(shortDate(r.billed_at))}</div>` : ""}</td>
-          <td class="small">${esc(RC_PAID[r.paid_with])}${r.card_last4 ? " " + esc(r.card_last4) : ""}</td>
-          <td>${esc(r.person_name)}</td>
+          <td>${r.cost_type === "overhead" ? '<span class="muted">Field/Office Supplies</span>' : esc(r.client_name)}${r.property && r.property !== r.client_name ? `<div class="small muted">${esc(r.property)}</div>` : ""}</td>
+          <td>${r.cost_type === "overhead" ? "" : esc(rcTypeLabel(r.cost_type))}${r.billed_at ? `<div class="small muted">Billed ${esc(shortDate(r.billed_at))}</div>` : ""}</td>
+          <td class="small">${esc(paidText(r))}${r.reimbursable ? `<div><span class="badge ${r.reimbursed_at ? "approved" : "new"}">${r.reimbursed_at ? "Reimbursed" : "Reimbursable"}</span></div>` : ""}</td>
+          <td>${esc(r.person_name)}<div class="small muted">${esc(new Date(r.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}</div></td>
           <td>${fl.length ? `<span class="badge oneoff" title="${esc(fl.map((m) => m.reason).join("; "))}">Possible duplicate</span>` : ""}${ov ? ` <span class="badge new" title="Materials also logged on a time entry">Materials logged too</span>` : ""}${r.photo_path ? "" : ' <span class="badge sent">No photo</span>'}</td>
           <td>${rcStatusBadge(r)}${r.qb_entered_at ? `<div class="small muted">${esc(shortDate(r.qb_entered_at))}</div>` : ""}</td>
           <td><button type="button" class="ghost small" data-open="${esc(r.id)}">Open</button></td>
@@ -1919,32 +1982,92 @@
       if (!(await confirmBox("Mark billed?", `${pick.length} billable ${pick.length === 1 ? "receipt" : "receipts"} (${money(sum(pick))}) will be marked as billed to the client today, so ${pick.length === 1 ? "it drops" : "they drop"} off the unbilled report.`, "Mark billed"))) return;
       try { await S.updateReceipts(pick.map((r) => r.id), { billed_at: today() }); state.rc.all = null; toast("Marked billed."); reload(); } catch (e) { fail(e); }
     };
+    $("#rqPhotos").onclick = async () => {
+      const pick = all.filter((r) => selected().includes(r.id) && r.photo_path);
+      if (!pick.length) return toast("Tick the receipts whose photos you want first.");
+      toast(`Downloading ${pick.length} ${pick.length === 1 ? "file" : "files"}…`);
+      for (const r of pick) { await downloadReceiptFile(r); await new Promise((res) => setTimeout(res, 400)); }
+    };
+    $("#rqReimb").onclick = async () => {
+      const ids = selected();
+      const pick = all.filter((r) => ids.includes(r.id) && r.reimbursable && !r.reimbursed_at && r.status !== "duplicate");
+      if (!pick.length) return toast("Tick reimbursable receipts that haven't been paid back yet.");
+      if (!(await confirmBox("Mark reimbursed?", `${pick.length} ${pick.length === 1 ? "receipt" : "receipts"} (${money(sum(pick))}) will be marked as paid back today, so ${pick.length === 1 ? "it drops" : "they drop"} off the reimbursable report.`, "Mark reimbursed"))) return;
+      try { await S.updateReceipts(pick.map((r) => r.id), { reimbursed_at: today() }); state.rc.all = null; toast("Marked reimbursed."); reload(); } catch (e) { fail(e); }
+    };
     $("#rqDownload").onclick = () => Exports.exportReceipts(rows, { title: "Receipts", subtitle: receiptFilterText(), filename: `Harmony Horticulture Receipts ${today()}.xlsx`, flags: dups.byId, overlaps }).catch(fail);
   }
   function receiptFilterText() {
     const q = state.rc.queue;
     const c = clientById(q.clientId);
-    return [q.status ? RC_STATUS[q.status][0] : "All", q.type ? (q.type === "bills" ? "Vendor bills" : q.type === "unbilled" ? "Billable, not billed yet" : rcTypeLabel(q.type)) : "", c ? c.name : "", q.from || q.to ? `${q.from || "start"} to ${q.to || "today"}` : ""].filter(Boolean).join(" · ");
+    return [q.status ? RC_STATUS[q.status][0] : "All", q.type ? (q.type === "bills" ? "Invoices" : q.type === "unbilled" ? "Billable, not billed yet" : q.type === "reimb" ? "Reimbursable, not paid back" : rcTypeLabel(q.type)) : "", c ? c.name : "", q.from || q.to ? `${q.from || "start"} to ${q.to || "today"}` : ""].filter(Boolean).join(" · ");
   }
 
-  function markEnteredModal(ids, alreadyCount, flaggedCount) {
+  function markEnteredModal(ids, alreadyCount, flaggedCount, one) {
     if (!ids.length) return toast("Those are already marked as entered in QuickBooks.");
     modal(`
-      <h2>Entered in QuickBooks</h2>
+      <h2>Mark complete</h2>
+      ${one ? `<p><strong>${esc(one.vendor)} · ${esc(signedMoney(one.amount))}</strong><br><span class="small muted">${esc(niceDate(one.purchase_date))} · ${esc(one.cost_type === "overhead" ? "Field/Office Supplies" : one.client_name)} · ${esc(one.person_name)}</span></p>` : ""}
       <p class="small muted">Marks ${ids.length} ${ids.length === 1 ? "receipt" : "receipts"} as keyed into QuickBooks, so nobody enters ${ids.length === 1 ? "it" : "them"} again. The app doesn't send anything to QuickBooks.</p>
       ${alreadyCount ? `<p class="small">${alreadyCount} of the ones you ticked ${alreadyCount === 1 ? "is" : "are"} already marked and will be left as they are.</p>` : ""}
       ${flaggedCount ? `<p class="small" style="color:#A3125A"><strong>${flaggedCount} ${flaggedCount === 1 ? "is" : "are"} flagged as a possible duplicate.</strong> Open ${flaggedCount === 1 ? "it" : "them"} first to check, unless you've already looked.</p>` : ""}
-      <div class="field"><label for="meDate">Date entered</label><input type="date" id="meDate" value="${today()}"></div>
-      <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Mark entered</button></div>`,
+      <div class="field"><label for="meDate">Date entered in QuickBooks</label><input type="date" id="meDate" value="${today()}"></div>
+      <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Mark complete</button></div>`,
     (m, close) => {
       $("[data-close]", m).onclick = close;
       $("[data-go]", m).onclick = async () => {
         try {
           await S.updateReceipts(ids, { status: "entered", qb_entered_at: $("#meDate", m).value || today() });
-          close(); state.rc.all = null; toast(`${ids.length} marked as entered in QuickBooks.`); renderReceipts();
+          close(); state.rc.all = null; toast(`${ids.length} marked complete.`); renderReceipts();
         } catch (e) { fail(e); }
       };
     });
+  }
+
+  // The details laid out to paste into QuickBooks
+  function qbText(r) {
+    const d = parseISO(r.purchase_date);
+    return [
+      `Vendor: ${r.vendor}`,
+      `Date: ${pad(d.getMonth() + 1)}/${pad(d.getDate())}/${d.getFullYear()}`,
+      `Amount: ${signedMoney(r.amount)}`,
+      `Paid with: ${paidText(r)}${r.paid_with === "account" && r.due_date ? ", due " + niceDate(r.due_date, { month: "short", day: "numeric", year: "numeric" }) : ""}`,
+      `Customer: ${r.cost_type === "overhead" ? "Field/Office Supplies (no client)" : `${r.client_qb_name || r.client_name}${r.property && r.property !== r.client_name ? " · " + r.property : ""} (${rcTypeLabel(r.cost_type)})`}`,
+      r.ref_number ? `${r.kind === "bill" ? "Invoice" : "Receipt"} #: ${r.ref_number}` : "",
+      r.reimbursable ? `Reimburse: ${r.person_name}` : "",
+      `Memo: ${r.notes || ""} (sent in by ${r.person_name})`,
+    ].filter(Boolean).join("\n");
+  }
+  async function copyText(text, msg) {
+    try { await navigator.clipboard.writeText(text); toast(msg || "Copied."); }
+    catch (e) { modal(`<h2>Copy this</h2><textarea style="min-height:180px" readonly>${esc(text)}</textarea><div class="btn-row" style="justify-content:flex-end;margin-top:10px"><button data-close>Close</button></div>`, (m, close) => { $("textarea", m).select(); $("[data-close]", m).onclick = close; }); }
+  }
+  async function downloadReceiptFile(r) {
+    try {
+      const url = await S.receiptFileUrl(r.photo_path);
+      if (!url) return toast("The photo isn't available.", true);
+      const blob = await (await fetch(url)).blob();
+      const ext = (/\.([a-z0-9]+)$/i.exec(r.photo_path) || [])[1] || (r.photo_type === "application/pdf" ? "pdf" : "jpg");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${r.vendor} ${r.purchase_date} ${Math.abs(r.amount).toFixed(2)}.${ext}`.replace(/[\\/:*?"<>|]/g, "-");
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    } catch (e) { fail(e); }
+  }
+
+  async function openReceiptFromLink(id, complete) {
+    try {
+      state.rc.tab = "queue";
+      renderReceipts();
+      const data = await loadReceiptData();
+      const r = data.all.find((x) => x.id === id);
+      if (!r) return toast("That receipt isn't in the app any more.", true);
+      if (complete && r.status === "entered") { toast(`${r.vendor} ${signedMoney(r.amount)} is already marked complete.`); return receiptDetail(r); }
+      if (complete && r.status === "duplicate") { toast("That one was set aside as a duplicate."); return receiptDetail(r); }
+      if (complete) return markEnteredModal([r.id], 0, (data.dups.byId[r.id] || []).length, r);
+      receiptDetail(r);
+    } catch (e) { fail(e); }
   }
 
   async function receiptDetail(r) {
@@ -1953,13 +2076,17 @@
     const flags = (data.dups.byId[r.id] || []);
     const ov = data.overlaps[r.id] || [];
     const client = clientById(r.client_id);
+    if (!state.rc.cards) state.rc.cards = await S.receiptCards();
+    const cards = state.rc.cards;
+    const pk = paidKey({ ...r, otherCard: r.paid_with === "card" && !r.card_name }, cards);
     modal(`
       <div class="rc-detail${r.photo_path ? "" : " no-photo"}">
         <div class="rc-photo" id="rdPhoto">${r.photo_path ? '<p class="muted small">Loading photo…</p>' : '<p class="muted small">No photo or file was added.</p>'}</div>
         <div>
-          <p class="eyebrow" style="margin-bottom:2px">${esc(r.kind === "bill" ? "Vendor bill" : "Receipt")} · sent in by ${esc(r.person_name)} · ${esc(new Date(r.created_at).toLocaleString())}</p>
+          <p class="eyebrow" style="margin-bottom:2px">${esc(kindLabel(r))} · sent in by ${esc(r.person_name)} · ${esc(new Date(r.created_at).toLocaleString())}</p>
           <h2 style="margin-bottom:8px">${esc(r.vendor)} · ${esc(signedMoney(r.amount))}</h2>
-          <div>${rcStatusBadge(r)}${r.qb_entered_at ? ` <span class="small muted">on ${esc(niceDate(r.qb_entered_at))}${r.qb_entered_by ? " by " + esc(personName(r.qb_entered_by)) : ""}</span>` : ""}${r.billed_at ? ` <span class="badge approved">Billed ${esc(shortDate(r.billed_at))}</span>` : ""}</div>
+          <div>${rcStatusBadge(r)}${r.qb_entered_at ? ` <span class="small muted">on ${esc(niceDate(r.qb_entered_at))}${r.qb_entered_by ? " by " + esc(personName(r.qb_entered_by)) : ""}</span>` : ""}${r.billed_at ? ` <span class="badge approved">Billed ${esc(shortDate(r.billed_at))}</span>` : ""}${r.reimbursable ? ` <span class="badge ${r.reimbursed_at ? "approved" : "new"}">${r.reimbursed_at ? "Reimbursed " + esc(shortDate(r.reimbursed_at)) : "Reimbursable"}</span>` : ""}</div>
+          <div class="btn-row" style="margin-top:10px"><button type="button" class="secondary small" data-copy>Copy for QuickBooks</button>${r.photo_path ? `<button type="button" class="secondary small" data-dl>Download ${r.photo_type === "application/pdf" ? "PDF" : "photo"}</button>` : ""}</div>
           ${flags.length ? `<div class="rc-flag"><strong>Possible duplicate</strong>${flags.map((m) => `
             <div class="rc-flag-row"><div>${esc(m.other.vendor)} ${esc(signedMoney(m.other.amount))} on ${esc(shortDate(m.other.purchase_date))}, ${esc(m.other.person_name)} · ${rcStatusBadge(m.other)}<div class="small muted">${esc(m.reason)}</div></div>
               <div class="btn-row"><button type="button" class="ghost small" data-other="${esc(m.other.id)}">Open it</button><button type="button" class="secondary small" data-clear="${esc(m.other.id)}">Not a duplicate</button>${r.status !== "entered" ? `<button type="button" class="danger small" data-dupof="${esc(m.other.id)}">Set this one aside</button>` : ""}</div></div>`).join("")}</div>` : ""}
@@ -1967,22 +2094,24 @@
           <div class="grid2" style="margin-top:12px">
             <div class="field"><label for="rdVendor">Vendor</label><input id="rdVendor" value="${esc(r.vendor)}"></div>
             <div class="field"><label for="rdAmount">Amount ($, minus for a credit)</label><input id="rdAmount" type="number" step="0.01" value="${esc(r.amount.toFixed(2))}"></div>
-            <div class="field"><label for="rdDate">${r.kind === "bill" ? "Bill date" : "Date"}</label><input id="rdDate" type="date" value="${esc(r.purchase_date)}"></div>
+            <div class="field"><label for="rdDate">Date of purchase</label><input id="rdDate" type="date" value="${esc(r.purchase_date)}"></div>
             <div class="field"><label for="rdRef">${r.kind === "bill" ? "Invoice #" : "Receipt #"}</label><input id="rdRef" value="${esc(r.ref_number || "")}"></div>
-            <div class="field"><label for="rdType">Type</label><select id="rdType">${RC_TYPES.map(([v, l]) => `<option value="${v}" ${r.cost_type === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-            <div class="field"><label for="rdClient">Client</label><input id="rdClient" list="rqClientList2" value="${esc(client ? client.name : "")}" placeholder="None for overhead"><datalist id="rqClientList2">${state.lists.clients.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
-            <div class="field"><label for="rdPaid">Paid with</label><select id="rdPaid">${Object.entries(RC_PAID).map(([k, l]) => `<option value="${k}" ${r.paid_with === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-            <div class="field"><label for="rdCard">Card last 4</label><input id="rdCard" maxlength="4" inputmode="numeric" value="${esc(r.card_last4 || "")}"></div>
+            <div class="field"><label for="rdType">For</label><select id="rdType">${RC_ALL_TYPES.map(([v, l]) => `<option value="${v}" ${r.cost_type === v ? "selected" : ""}>${v === "overhead" ? l : "Client: " + l}</option>`).join("")}</select></div>
+            <div class="field"><label for="rdClient">Client</label><input id="rdClient" list="rqClientList2" value="${esc(client ? client.name : "")}" placeholder="None for supplies"><datalist id="rqClientList2">${state.lists.clients.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
+            <div class="field"><label for="rdPaid">Paid with</label><select id="rdPaid">${cards.map((c, i) => `<option value="card:${i}" ${pk === "card:" + i ? "selected" : ""}>${esc((c.name || "Company card") + (c.last4 ? " (" + c.last4 + ")" : ""))}</option>`).join("")}<option value="card:other" ${pk === "card:other" ? "selected" : ""}>Another company card</option><option value="personal" ${pk === "personal" ? "selected" : ""}>Paid personally</option><option value="account" ${pk === "account" ? "selected" : ""}>Invoice to pay</option></select></div>
+            <div class="field"><label for="rdCard">Card last 4 (another card)</label><input id="rdCard" maxlength="4" inputmode="numeric" value="${esc(pk === "card:other" ? r.card_last4 || "" : "")}"></div>
             <div class="field"><label for="rdProperty">Property</label><input id="rdProperty" value="${esc(r.property || "")}"></div>
             ${r.kind === "bill" ? `<div class="field"><label for="rdDue">Due date</label><input id="rdDue" type="date" value="${esc(r.due_date || "")}"></div>` : "<div></div>"}
           </div>
-          <div class="field"><label for="rdNotes">What it was for</label><textarea id="rdNotes" maxlength="500">${esc(r.notes || "")}</textarea></div>
+          <div class="field"><label class="check"><input type="checkbox" id="rdReimb" ${r.reimbursable ? "checked" : ""}> Reimbursable (pay ${esc(r.person_name)} back)</label></div>
+          <div class="field"><label for="rdNotes">Reason for the purchase</label><textarea id="rdNotes" maxlength="500">${esc(r.notes || "")}</textarea></div>
           <div class="field"><label for="rdAdmin">Office note</label><input id="rdAdmin" value="${esc(r.admin_note || "")}" placeholder="Only admins see this"></div>
           <div class="btn-row">
             <button type="button" data-save class="secondary">Save changes</button>
-            ${r.status === "to_review" ? `<button type="button" data-entered>Mark entered in QuickBooks</button>` : ""}
+            ${r.status === "to_review" ? `<button type="button" data-entered>Mark complete (in QuickBooks)</button>` : ""}
             ${r.status === "entered" ? `<button type="button" class="secondary" data-unenter>Undo "entered"</button>` : ""}
             ${r.status === "duplicate" ? `<button type="button" class="secondary" data-restore>Put back in the queue</button>` : ""}
+            ${r.reimbursable && r.status !== "duplicate" ? (r.reimbursed_at ? `<button type="button" class="secondary" data-unreimb>Undo "reimbursed"</button>` : `<button type="button" class="secondary" data-reimb>Mark reimbursed</button>`) : ""}
             ${r.cost_type === "billable" && r.status !== "duplicate" ? (r.billed_at ? `<button type="button" class="secondary" data-unbill>Undo "billed"</button>` : `<button type="button" class="secondary" data-bill>Mark billed to client</button>`) : ""}
           </div>
           <div class="btn-row" style="margin-top:10px">
@@ -2011,14 +2140,18 @@
         const v = $("#rdClient", m).value.trim().toLowerCase();
         const c = state.lists.clients.find((x) => x.name.toLowerCase() === v);
         const type = $("#rdType", m).value;
-        if (type !== "overhead" && !c) return toast("Pick a client from the list, or choose Overhead.", true);
+        if (type !== "overhead" && !c) return toast("Pick a client from the list, or choose Field/Office Supplies.", true);
+        const pv = $("#rdPaid", m).value;
         const card = $("#rdCard", m).value.trim();
-        if (card && !/^\d{4}$/.test(card)) return toast("Card: use the last 4 digits.", true);
+        if (pv === "card:other" && card && !/^\d{4}$/.test(card)) return toast("Card: use the last 4 digits.", true);
+        const named = pv.startsWith("card:") && pv !== "card:other" ? cards[Number(pv.slice(5))] : null;
+        if (!$("#rdNotes", m).value.trim()) return toast("Add the reason for the purchase.", true);
         try {
           await S.saveReceipt({
             id: r.id, kind: r.kind, vendor: $("#rdVendor", m).value, amount: Number($("#rdAmount", m).value), purchase_date: $("#rdDate", m).value,
             due_date: $("#rdDue", m) ? $("#rdDue", m).value || null : r.due_date, ref_number: $("#rdRef", m).value.trim() || null,
-            cost_type: type, client_id: type === "overhead" ? null : c.id, paid_with: $("#rdPaid", m).value, card_last4: card || null,
+            cost_type: type, client_id: type === "overhead" ? null : c.id, paid_with: pv.startsWith("card:") ? "card" : pv,
+            card_name: named ? named.name || null : null, card_last4: named ? named.last4 || null : pv === "card:other" ? card || null : null, reimbursable: $("#rdReimb", m).checked,
             property: $("#rdProperty", m).value.trim() || null, notes: $("#rdNotes", m).value.trim() || null, admin_note: $("#rdAdmin", m).value.trim() || null,
           }, true);
           after("Changes saved.");
@@ -2034,6 +2167,13 @@
       if (bl) bl.onclick = () => update({ billed_at: today() }, "Marked billed to the client.");
       const ub = $("[data-unbill]", m);
       if (ub) ub.onclick = () => update({ billed_at: null }, "Back on the unbilled list.");
+      const rb = $("[data-reimb]", m);
+      if (rb) rb.onclick = () => update({ reimbursed_at: today() }, `Marked as paid back to ${r.person_name}.`);
+      const urb = $("[data-unreimb]", m);
+      if (urb) urb.onclick = () => update({ reimbursed_at: null }, "Back on the reimbursable list.");
+      $("[data-copy]", m).onclick = () => copyText(qbText(r), "Copied. Paste it into QuickBooks.");
+      const dl = $("[data-dl]", m);
+      if (dl) dl.onclick = () => downloadReceiptFile(r);
       $("[data-hist]", m).onclick = () => receiptHistoryModal(r);
       $("[data-del]", m).onclick = async () => {
         close();
@@ -2046,13 +2186,14 @@
   async function receiptHistoryModal(r) {
     let rows = [];
     try { rows = await S.receiptHistory(r.id); } catch (e) { return fail(e); }
-    const fields = { vendor: "Vendor", amount: "Amount", purchase_date: "Date", ref_number: "Number", cost_type: "Type", client_id: "Client", paid_with: "Paid with", card_last4: "Card", status: "Status", qb_entered_at: "Entered in QuickBooks", billed_at: "Billed", notes: "What it was for", admin_note: "Office note" };
+    const fields = { vendor: "Vendor", amount: "Amount", purchase_date: "Date", ref_number: "Number", cost_type: "Type", client_id: "Client", paid_with: "Paid with", card_name: "Card", card_last4: "Card last 4", reimbursable: "Reimbursable", reimbursed_at: "Reimbursed", status: "Status", qb_entered_at: "Entered in QuickBooks", billed_at: "Billed", notes: "What it was for", admin_note: "Office note" };
     const show = (k, v) => {
       if (v == null || v === "") return "—";
       if (k === "client_id") { const c = clientById(v); return c ? c.name : v; }
       if (k === "cost_type") return rcTypeLabel(v);
       if (k === "status") return (RC_STATUS[v] || [v])[0];
       if (k === "paid_with") return RC_PAID[v] || v;
+      if (k === "reimbursable") return v ? "Yes" : "No";
       return v;
     };
     const html = rows.map((h) => {
@@ -2074,12 +2215,22 @@
     body.innerHTML = `
       <div class="card">
         <h2>Unbilled client costs</h2>
-        <p class="small muted">Billable receipts and bills not marked as billed yet, by client: one summary tab and one tab per client. Receipts set aside as duplicates are left out.</p>
+        <p class="small muted">Billable receipts and invoices not marked as billed yet, by client: one summary tab and one tab per client. Receipts set aside as duplicates are left out.</p>
         <div class="grid4">
           <div class="field"><label for="ruFrom">From</label><input type="date" id="ruFrom" value="${esc(rr.from)}"></div>
           <div class="field"><label for="ruTo">To</label><input type="date" id="ruTo" value="${esc(rr.to)}"></div>
         </div>
         <button type="button" id="ruGo">Download</button>
+      </div>
+      <div class="card">
+        <h2>Reimbursable</h2>
+        <p class="small muted">Receipts marked reimbursable, by the person to pay back: a summary tab and one tab per person. Use the review queue's "Reimbursable, not paid back" filter and Mark reimbursed once you've paid them.</p>
+        <div class="grid4">
+          <div class="field"><label for="rbFrom">From</label><input type="date" id="rbFrom" value="${esc(rr.rbFrom || monthStart())}"></div>
+          <div class="field"><label for="rbTo">To</label><input type="date" id="rbTo" value="${esc(rr.rbTo || today())}"></div>
+          <div class="field"><label for="rbWhich">Show</label><select id="rbWhich"><option value="open" ${rr.rbWhich !== "all" ? "selected" : ""}>Not paid back yet</option><option value="all" ${rr.rbWhich === "all" ? "selected" : ""}>All, including paid back</option></select></div>
+        </div>
+        <button type="button" id="rbGo">Download</button>
       </div>
       <div class="card">
         <h2>Likely duplicates</h2>
@@ -2088,10 +2239,13 @@
       </div>
       <div class="card">
         <h2>Monthly list by card</h2>
-        <p class="small muted">Everything sent in for one month, with a tab for each card (to check against the card statement), one for things paid personally, and one for vendor bills.</p>
+        <p class="small muted">Everything sent in for one month, with a tab for each card (to check against the card statement), one for things paid personally, and one for invoices to pay.</p>
         <div class="grid4"><div class="field"><label for="rmMonth">Month</label><input type="month" id="rmMonth" value="${esc(rr.month)}"></div></div>
         <button type="button" id="rmGo">Download</button>
       </div>`;
+    $("#rbFrom").onchange = (e) => { rr.rbFrom = e.target.value; };
+    $("#rbTo").onchange = (e) => { rr.rbTo = e.target.value; };
+    $("#rbWhich").onchange = (e) => { rr.rbWhich = e.target.value; };
     $("#ruFrom").onchange = (e) => { rr.from = e.target.value; };
     $("#ruTo").onchange = (e) => { rr.to = e.target.value; };
     $("#rmMonth").onchange = (e) => { rr.month = e.target.value; };
@@ -2102,6 +2256,15 @@
         const rows = all.filter((r) => r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate" && (!rr.from || r.purchase_date >= rr.from) && (!rr.to || r.purchase_date <= rr.to));
         if (!rows.length) return toast("Nothing billable is waiting to be billed in these dates.");
         await Exports.exportUnbilledCosts(rows, { from: rr.from, to: rr.to });
+      } catch (e) { fail(e); }
+    };
+    $("#rbGo").onclick = async () => {
+      try {
+        const { all } = await data();
+        const from = $("#rbFrom").value, to = $("#rbTo").value, open = $("#rbWhich").value !== "all";
+        const rows = all.filter((r) => r.reimbursable && r.status !== "duplicate" && (!open || !r.reimbursed_at) && (!from || r.purchase_date >= from) && (!to || r.purchase_date <= to));
+        if (!rows.length) return toast(open ? "Nothing waiting to be paid back in these dates." : "No reimbursable receipts in these dates.");
+        await Exports.exportReimbursable(rows, { from, to, open });
       } catch (e) { fail(e); }
     };
     $("#rdGo").onclick = async () => {
@@ -2123,25 +2286,46 @@
     };
   }
 
-  // ---------- admin: who gets the email ----------
+  // ---------- admin: emails and cards ----------
   async function renderReceiptSettings(body) {
     body.innerHTML = `<div class="card"><p class="muted">Loading…</p></div>`;
     let s;
     try { s = await S.receiptSettings(); } catch (e) { body.innerHTML = `<div class="card">${esc(S.friendlyError(e))}</div>`; return; }
-    body.innerHTML = `
+    const cards = (s.cards || []).map((c) => ({ ...c }));
+    const draw = () => {
+      body.innerHTML = `
       <div class="card">
-        <h2>Email each new receipt or bill to</h2>
-        <p class="small muted">Every time someone sends in a receipt or vendor bill, these people get an email with the details and the photo attached, plus a warning when it looks like a duplicate. Replying to the email goes to the person who sent it in. Nobody gets an email about a receipt they sent in themselves.</p>
-        <div class="field"><label for="rsTo">Email addresses, one per line</label><textarea id="rsTo" rows="4" placeholder="name@harmonyhorticulture.com">${esc((s.notify_to || []).join("\n"))}</textarea></div>
-        ${S.mode === "demo" ? `<p class="small muted">Demo mode doesn't send email.</p>` : ""}
-        <button type="button" id="rsSave">Save</button>
-      </div>`;
-    $("#rsSave").onclick = async () => {
-      const list = $("#rsTo").value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
-      const bad = list.filter((x) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
-      if (bad.length) return toast(`Check ${bad.join(", ")}: that doesn't look like an email address.`, true);
-      try { await S.saveReceiptSettings({ notify_to: Array.from(new Set(list)) }); toast("Saved."); } catch (e) { fail(e); }
+        <h2>Emails</h2>
+        <div class="field"><label for="rsTo">Send to (one email address per line)</label><textarea id="rsTo" rows="3" placeholder="name@harmonyhorticulture.com">${esc((s.notify_to || []).join("\n"))}</textarea></div>
+        <div class="field"><label class="check"><input type="checkbox" id="rsDigest" ${s.digest_on !== false ? "checked" : ""}> <span><strong>Morning summary</strong> at 7 AM of every receipt and invoice sent in the day before, with the photos and PDFs attached, the details ready to copy into QuickBooks, and a Mark complete button for each. No email on days when nothing came in.</span></label></div>
+        <div class="field"><label class="check"><input type="checkbox" id="rsEach" ${s.notify_each ? "checked" : ""}> <span><strong>An email for every receipt</strong> as soon as it's sent in, with the photo attached. Leave this off to get only the morning summary.</span></label></div>
+        <p class="small muted">Replying to an email goes to the person who sent the receipt in.${S.mode === "demo" ? " Demo mode doesn't send email." : ""}</p>
+      </div>
+      <div class="card">
+        <h2>Company cards</h2>
+        <p class="small muted">People pick from these under "Paid with" when they send in a receipt. They can also choose Another company card, I paid myself, or (for invoices) Not paid yet.</p>
+        ${cards.map((c, i) => `<div class="grid4" style="align-items:end"><div class="field" style="grid-column:span 2"><label for="rsCn${i}">Card name</label><input id="rsCn${i}" data-cn="${i}" value="${esc(c.name || "")}" placeholder="Stephanie's card"></div><div class="field"><label for="rsCl${i}">Last 4 digits</label><input id="rsCl${i}" data-cl="${i}" maxlength="4" inputmode="numeric" value="${esc(c.last4 || "")}"></div><div class="field"><button type="button" class="ghost small" data-cx="${i}">Remove</button></div></div>`).join("")}
+        <button type="button" class="secondary small" id="rsAddCard">+ Add a card</button>
+      </div>
+      <button type="button" id="rsSave">Save settings</button>`;
+      const readCards = () => cards.forEach((c, i) => { c.name = $(`[data-cn="${i}"]`).value.trim(); c.last4 = $(`[data-cl="${i}"]`).value.trim(); });
+      const readAll = () => { readCards(); s.notify_to = $("#rsTo").value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean); s.digest_on = $("#rsDigest").checked; s.notify_each = $("#rsEach").checked; };
+      $("#rsAddCard").onclick = () => { readAll(); cards.push({ name: "", last4: "" }); draw(); };
+      $$("[data-cx]").forEach((b) => (b.onclick = () => { readAll(); cards.splice(Number(b.dataset.cx), 1); draw(); }));
+      $("#rsSave").onclick = async () => {
+        readAll();
+        const bad = s.notify_to.filter((x) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+        if (bad.length) return toast(`Check ${bad.join(", ")}: that doesn't look like an email address.`, true);
+        const list = cards.filter((c) => c.name || c.last4);
+        if (list.some((c) => c.last4 && !/^\d{4}$/.test(c.last4))) return toast("Card numbers: use just the last 4 digits.", true);
+        if (list.some((c) => !c.name)) return toast("Give each card a name, like Stephanie's card.", true);
+        try {
+          await S.saveReceiptSettings({ notify_to: Array.from(new Set(s.notify_to)), digest_on: s.digest_on, notify_each: s.notify_each, cards: list });
+          state.rc.cards = null; toast("Saved.");
+        } catch (e) { fail(e); }
+      };
     };
+    draw();
   }
 
   // =====================================================================

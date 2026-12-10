@@ -404,9 +404,10 @@
   // =====================================================================
   // Receipts and bills
   // =====================================================================
-  const RC_TYPE = { billable: "Billable", estimated: "Estimated job", overhead: "Overhead" };
-  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Bill to pay" };
-  const RC_STATUS = { to_review: "To review", entered: "Entered in QuickBooks", duplicate: "Set aside: duplicate" };
+  const RC_TYPE = { billable: "Billable", estimated: "Estimated job", overhead: "Field/Office Supplies" };
+  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Invoice to pay" };
+  const RC_STATUS = { to_review: "To review", entered: "Complete: in QuickBooks", duplicate: "Set aside: duplicate" };
+  const paidText = (r) => (r.paid_with === "card" ? `${r.card_name || "Company card"}${r.card_last4 ? " " + r.card_last4 : ""}` : RC_PAID[r.paid_with] || r.paid_with);
   const sumAmt = (list) => list.reduce((s, r) => s + Number(r.amount), 0);
   const byReceiptDate = (a, b) => (a.purchase_date + (a.created_at || "")).localeCompare(b.purchase_date + (b.created_at || ""));
   const receiptColumns = (opts = {}) => [
@@ -417,20 +418,24 @@
     ...(opts.noClient ? [] : [{ header: "Client", key: "client", width: 28, wrap: true }]),
     { header: "Type", key: "type", width: 14 },
     { header: "Paid with", key: "paid", width: 18 },
-    { header: "What it was for", key: "notes", width: 36, wrap: true },
+    { header: "Reimbursable", key: "reimb", width: 14 },
+    { header: "Reason for purchase", key: "notes", width: 36, wrap: true },
     { header: "Sent in by", key: "person", width: 18 },
+    { header: "Sent in", key: "sent", width: 17, numFmt: "mm/dd/yyyy h:mm AM/PM" },
     { header: "QuickBooks", key: "status", width: 20 },
     { header: "Billed", key: "billed", width: 12, numFmt: DATE },
     ...(opts.flags ? [{ header: "Check", key: "check", width: 34, wrap: true }] : []),
   ];
   const receiptRow = (r, opts = {}) => ({
     date: fmtDate(r.purchase_date),
-    vendor: r.vendor + (r.kind === "bill" ? " (bill)" : ""),
+    vendor: r.vendor + (r.kind === "bill" ? " (invoice)" : ""),
     ref: r.ref_number || "",
     amount: Number(r.amount),
-    client: r.cost_type === "overhead" ? "Overhead" : (r.client_name || "") + (r.property && r.property !== r.client_name ? ` · ${r.property}` : ""),
+    client: r.cost_type === "overhead" ? "Field/Office Supplies" : (r.client_name || "") + (r.property && r.property !== r.client_name ? ` · ${r.property}` : ""),
     type: RC_TYPE[r.cost_type] || r.cost_type,
-    paid: RC_PAID[r.paid_with] + (r.card_last4 ? " " + r.card_last4 : ""),
+    paid: paidText(r),
+    reimb: r.reimbursable ? (r.reimbursed_at ? `Paid back ${fmtDate(r.reimbursed_at).toLocaleDateString()}` : "Yes") : "",
+    sent: r.created_at ? new Date(r.created_at) : null,
     notes: r.notes || "",
     person: r.person_name,
     status: (RC_STATUS[r.status] || r.status) + (r.qb_entered_at ? " " + fmtDate(r.qb_entered_at).toLocaleDateString() : ""),
@@ -489,7 +494,7 @@
     const wb = new ExcelJS.Workbook();
     const used = new Set();
     const LEVEL = { strong: "Very likely", likely: "Likely", possible: "Possible" };
-    const side = (r) => `${r.vendor} · ${fmtDate(r.purchase_date).toLocaleDateString()}${r.ref_number ? " · #" + r.ref_number : ""}\n${r.cost_type === "overhead" ? "Overhead" : r.client_name} · ${r.person_name}\n${RC_STATUS[r.status]}`;
+    const side = (r) => `${r.vendor} · ${fmtDate(r.purchase_date).toLocaleDateString()}${r.ref_number ? " · #" + r.ref_number : ""}\n${r.cost_type === "overhead" ? "Field/Office Supplies" : r.client_name} · ${r.person_name}\n${RC_STATUS[r.status]}`;
     await brandedSheet(wb, used, {
       name: "Likely duplicates", title: "Likely duplicates", subtitle: `${pairs.length} pairs to check · nothing has been changed`,
       columns: [
@@ -527,11 +532,11 @@
     const groups = new Map();
     const add = (k, r) => { if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); };
     live.forEach((r) => {
-      if (r.kind === "bill" && r.paid_with === "account") add("Vendor bills", r);
+      if (r.paid_with === "account") add("Invoices to pay", r);
       else if (r.paid_with === "personal") add("Paid personally", r);
-      else add(r.card_last4 ? `Card ${r.card_last4}` : "Card (no number)", r);
+      else add(r.card_name ? r.card_name + (r.card_last4 ? " " + r.card_last4 : "") : r.card_last4 ? `Card ${r.card_last4}` : "Card (no number)", r);
     });
-    const order = (k) => (k.startsWith("Card ") ? "0" + k : k === "Paid personally" ? "1" : "2");
+    const order = (k) => (k === "Paid personally" ? "1" : k === "Invoices to pay" ? "2" : "0" + k);
     const keys = Array.from(groups.keys()).sort((a, b) => order(a).localeCompare(order(b)));
     const sub = `${month} · ${rangeText(from, to)}`;
     await brandedSheet(wb, used, {
@@ -541,7 +546,7 @@
         { header: "Receipts", key: "count", width: 10, align: "right" },
         { header: "Billable", key: "billable", width: 13, numFmt: MONEY, align: "right" },
         { header: "Estimated job", key: "estimated", width: 13, numFmt: MONEY, align: "right" },
-        { header: "Overhead", key: "overhead", width: 13, numFmt: MONEY, align: "right" },
+        { header: "Field/Office Supplies", key: "overhead", width: 13, numFmt: MONEY, align: "right" },
         { header: "Total", key: "amount", width: 13, numFmt: MONEY, align: "right" },
         { header: "To review", key: "open", width: 10, align: "right" },
       ],
@@ -558,5 +563,32 @@
     await download(wb, `Harmony Horticulture Receipts by Card ${month}.xlsx`);
   }
 
-  window.Exports = { exportEntries, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard };
+  // Reimbursable receipts by the person to pay back
+  async function exportReimbursable(list, { from, to, open }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const sub = `${open ? "Not paid back yet" : "All reimbursable"} · ${rangeText(from, to)}`;
+    const groups = new Map();
+    list.slice().sort(byReceiptDate).forEach((r) => { const k = r.person_name || "Someone"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
+    const names = Array.from(groups.keys()).sort((a, b) => a.localeCompare(b));
+    const owed = (g) => sumAmt(g.filter((r) => !r.reimbursed_at));
+    await brandedSheet(wb, used, {
+      name: "Summary", title: "Reimbursable receipts", subtitle: sub,
+      columns: [
+        { header: "Person", key: "person", width: 28 },
+        { header: "Receipts", key: "count", width: 10, align: "right" },
+        { header: "Total", key: "amount", width: 14, numFmt: MONEY, align: "right" },
+        { header: "Still to pay back", key: "owed", width: 16, numFmt: MONEY, align: "right" },
+      ],
+      rows: names.map((n) => { const g = groups.get(n); return { person: n, count: g.length, amount: sumAmt(g), owed: owed(g) }; }),
+      totals: { person: "Total", count: list.length, amount: sumAmt(list), owed: owed(list) },
+    });
+    for (const n of names) {
+      const g = groups.get(n);
+      await brandedSheet(wb, used, { name: n, title: n, subtitle: sub, columns: receiptColumns(), rows: g.map((r) => receiptRow(r)), totals: { vendor: "Total", amount: sumAmt(g) } });
+    }
+    await download(wb, `Harmony Horticulture Reimbursable Receipts ${from || "start"} to ${to || "today"}.xlsx`);
+  }
+
+  window.Exports = { exportEntries, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
 })();

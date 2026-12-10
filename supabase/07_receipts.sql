@@ -1,7 +1,7 @@
 -- =====================================================================
--- Receipts and bills: one place for every receipt and vendor bill, each
--- tagged with its client and whether it's billable, an estimated job or
--- overhead. Nothing here goes to QuickBooks: an admin keys it in and marks
+-- Receipts and invoices: one place for every receipt and vendor invoice,
+-- each tagged with its client (billable or an estimated job) or Field/Office
+-- Supplies. Nothing here goes to QuickBooks: an admin keys it in and marks
 -- it "Entered in QuickBooks", so it can't be entered twice.
 --
 -- HOW TO USE: In Supabase, open SQL Editor > New query, paste this whole
@@ -11,6 +11,7 @@
 create table if not exists public.receipts (
   id              uuid primary key default gen_random_uuid(),
   user_id         uuid not null default auth.uid() references public.profiles(id),
+  -- 'receipt' or 'bill' (a vendor invoice)
   kind            text not null default 'receipt' check (kind in ('receipt', 'bill')),
   vendor          text not null check (char_length(btrim(vendor)) between 1 and 120),
   -- Negative for a return or credit
@@ -19,13 +20,19 @@ create table if not exists public.receipts (
   due_date        date,
   -- 'card' (company card), 'personal' (paid personally, to reimburse), 'account' (vendor bill to pay)
   paid_with       text not null default 'card' check (paid_with in ('card', 'personal', 'account')),
+  card_name       text,
   card_last4      text check (card_last4 is null or card_last4 ~ '^[0-9]{4}$'),
+  -- Ticked when the person paid and should be paid back
+  reimbursable    boolean not null default false,
+  reimbursed_at   date,
+  reimbursed_by   uuid references public.profiles(id),
   ref_number      text,
-  -- 'billable' (goes on a client invoice), 'estimated' (fixed-price job), 'overhead' (no client)
+  -- 'billable' (goes on a client invoice), 'estimated' (fixed-price job), 'overhead' (Field/Office Supplies, no client)
   cost_type       text not null check (cost_type in ('billable', 'estimated', 'overhead')),
   client_id       bigint references public.clients(id),
   property        text,
-  notes           text check (notes is null or char_length(notes) <= 500),
+  -- Reason for the purchase
+  notes           text not null check (char_length(btrim(notes)) between 1 and 500),
   photo_path      text,
   photo_name      text,
   photo_type      text,
@@ -62,11 +69,18 @@ create table if not exists public.receipt_history (
 );
 create index if not exists receipt_history_receipt on public.receipt_history (receipt_id);
 
--- Who gets an email for each new receipt or bill (set on the Receipts page)
+-- Who gets the emails, which emails, and the company cards people pick from
+-- (set on Receipts > Settings)
 create table if not exists public.receipt_settings (
-  id          int primary key default 1 check (id = 1),
-  notify_to   text[] not null default '{}',
-  updated_at  timestamptz not null default now()
+  id           int primary key default 1 check (id = 1),
+  notify_to    text[] not null default '{}',
+  -- Morning summary of the day before's receipts
+  digest_on    boolean not null default true,
+  digest_last  date,
+  -- An email for every receipt as it comes in
+  notify_each  boolean not null default false,
+  cards        jsonb not null default '[{"name": "Stephanie''s card", "last4": "1356"}, {"name": "Kasey''s card", "last4": ""}]',
+  updated_at   timestamptz not null default now()
 );
 -- Starts with Krista's own sign-in email, if her account is an admin
 insert into public.receipt_settings (id, notify_to)
@@ -85,6 +99,7 @@ begin
       new.status := 'to_review';
       new.qb_entered_at := null; new.qb_entered_by := null;
       new.billed_at := null; new.billed_by := null;
+      new.reimbursed_at := null; new.reimbursed_by := null;
       new.duplicate_of := null; new.cleared_matches := '{}'; new.admin_note := null;
     end if;
   else
@@ -95,6 +110,7 @@ begin
       new.user_id := old.user_id; new.status := old.status;
       new.qb_entered_at := old.qb_entered_at; new.qb_entered_by := old.qb_entered_by;
       new.billed_at := old.billed_at; new.billed_by := old.billed_by;
+      new.reimbursed_at := old.reimbursed_at; new.reimbursed_by := old.reimbursed_by;
       new.duplicate_of := old.duplicate_of; new.cleared_matches := old.cleared_matches; new.admin_note := old.admin_note;
     end if;
     new.updated_at := now();
@@ -104,6 +120,8 @@ begin
   if new.status <> 'entered' then new.qb_entered_at := null; new.qb_entered_by := null; end if;
   if new.billed_at is not null and (tg_op = 'INSERT' or old.billed_at is null) then new.billed_by := auth.uid(); end if;
   if new.billed_at is null then new.billed_by := null; end if;
+  if new.reimbursed_at is not null and (tg_op = 'INSERT' or old.reimbursed_at is null) then new.reimbursed_by := auth.uid(); end if;
+  if new.reimbursed_at is null then new.reimbursed_by := null; end if;
   if new.status <> 'duplicate' then new.duplicate_of := null; end if;
   return new;
 end $$;
@@ -190,6 +208,13 @@ language sql stable security definer set search_path = public as $$
 $$;
 grant execute on function public.receipt_candidates(numeric, date, text, text, uuid) to authenticated;
 
+-- The company cards people pick from when they send a receipt in
+create or replace function public.receipt_cards() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select case when is_active_user() then coalesce((select cards from receipt_settings where id = 1), '[]'::jsonb) else '[]'::jsonb end;
+$$;
+grant execute on function public.receipt_cards() to authenticated;
+
 -- ---------------------------------------------------------------------
 -- Receipt photos and PDFs: a private folder. People add files into their
 -- own folder; they and admins can open them.
@@ -207,3 +232,21 @@ create policy "receipt files add" on storage.objects for insert
   with check (bucket_id = 'receipts' and is_active_user() and (storage.foldername(name))[1] = auth.uid()::text);
 create policy "receipt files delete" on storage.objects for delete
   using (bucket_id = 'receipts' and (is_admin() or (storage.foldername(name))[1] = auth.uid()::text));
+
+-- ---------------------------------------------------------------------
+-- Morning summary: every day at 7 AM Arizona time (14:00 UTC), ask the
+-- receipt-digest Edge Function to email yesterday's receipts. The key
+-- below must match the function's DIGEST_KEY secret (docs/SETUP.md).
+-- Replace PASTE-THE-SAME-KEY-HERE before running this part.
+-- ---------------------------------------------------------------------
+-- create extension if not exists pg_cron;
+-- create extension if not exists pg_net;
+-- select vault.create_secret('PASTE-THE-SAME-KEY-HERE', 'receipt_digest_key');
+-- select cron.schedule('receipt-digest', '0 14 * * *', $cron$
+--   select net.http_post(
+--     url := 'https://YOUR-PROJECT.supabase.co/functions/v1/receipt-digest',
+--     headers := jsonb_build_object('Content-Type', 'application/json',
+--       'x-digest-key', (select decrypted_secret from vault.decrypted_secrets where name = 'receipt_digest_key')),
+--     body := '{}'::jsonb
+--   );
+-- $cron$);
