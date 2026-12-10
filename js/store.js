@@ -306,7 +306,10 @@
         for (const m of Importers.matchByContact(rows, existing)) {
           await check(await sb.from("clients").update({ name: m.full_name, qb_name: m.full_name }).eq("id", m.id));
         }
-        return check(await sb.rpc("import_clients", { p_rows: rows.map((r) => ({ full_name: r.full_name })), p_turn_off_missing: !!turnOff }));
+        const res = await check(await sb.rpc("import_clients", { p_rows: rows.map((r) => ({ full_name: r.full_name })), p_turn_off_missing: !!turnOff }));
+        // The internal "Admin - Name" clients aren't in QuickBooks; keep them on
+        if (turnOff) await check(await sb.from("clients").update({ active: true }).ilike("name", "Admin - %"));
+        return res;
       },
       async importMaterials(rows, turnOff) {
         return check(await sb.rpc("import_materials", { p_rows: rows, p_turn_off_missing: !!turnOff }));
@@ -513,6 +516,11 @@
     try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) { db = null; }
     if (!db) db = seed();
     if (!db.receipts || !(db.receiptSettings && db.receiptSettings.cards)) Object.assign(db, seedReceipts(db)); // demo data saved before receipts (or cards) existed
+    // Same as supabase/09_admin_time.sql: an "Admin - Name" client per person, and the two Admin services
+    db.people.forEach((p) => { const n = "Admin - " + p.full_name; if (p.full_name && !db.clients.some((c) => c.name === n)) db.clients.push({ id: ++db.nextId, name: n, qb_name: null, properties: [], one_off: false, active: true }); });
+    [["Admin - Harmony", "Office and admin work for Harmony itself"], ["Admin - Client", "Admin work for a client: calls, emails, scheduling, paperwork"]].forEach(([name, help], i) => {
+      if (!db.serviceTypes.some((s) => s.name === name)) db.serviceTypes.push({ id: ++db.nextId, name, help_text: help, qb_item: "Admin", billable: false, sort_order: 900 + i, active: true, for_person: "", rate: null });
+    });
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* ignore */ } };
     save();
     const nextId = () => ++db.nextId;
@@ -736,7 +744,7 @@
           if (c) { c.qb_name = n; c.active = true; updated++; } else { c = { id: nextId(), name: n, qb_name: n, properties: [], one_off: false, active: true }; db.clients.push(c); added++; }
           ids.add(c.id);
         });
-        if (turnOff) db.clients.forEach((c) => { if (c.active && !ids.has(c.id)) { c.active = false; off++; } });
+        if (turnOff) db.clients.forEach((c) => { if (c.active && !ids.has(c.id) && !/^admin - /i.test(c.name)) { c.active = false; off++; } });
         save();
         return { added, updated, turned_off: off };
       },

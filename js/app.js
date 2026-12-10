@@ -38,6 +38,14 @@
   const roleOptions = (sel) => ROLES.map(([v, l]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${l}</option>`).join("");
   const monthStart = () => today().slice(0, 8) + "01";
   const clientById = (id) => state.lists.clients.find((c) => c.id === Number(id));
+  // Each person has an internal client "Admin - Their Name" for admin time
+  const isAdminClient = (c) => !!c && /^admin - /i.test(c.name);
+  function adminClientFor(userId) {
+    const p = (state.profiles || []).find((x) => x.id === userId) || (state.me && state.me.id === userId ? state.me : null);
+    if (!p || !p.full_name) return null;
+    const want = ("admin - " + p.full_name).toLowerCase().trim();
+    return state.lists.clients.find((c) => c.active && c.name.toLowerCase().trim() === want) || null;
+  }
   const personName = (id) => { const p = state.profiles.find((x) => x.id === id); return p ? p.full_name || p.email : id === (state.me && state.me.id) ? state.me.full_name : "Someone"; };
 
   let toastTimer;
@@ -446,6 +454,7 @@
   const clockOn = () => !!(state.me && state.me.clock_on);
   const clockMins = (c, now = Date.now()) => Math.max(0, Math.round(((c.clock_out ? Date.parse(c.clock_out) : now) - Date.parse(c.clock_in)) / 60000));
   const hm = (mins) => `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
+  const hms = (c) => { const s = Math.max(0, Math.floor((Date.now() - Date.parse(c.clock_in)) / 1000)); return `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`; };
   const clockTime = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   const localDay = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
   const dayStartIso = (ymd) => new Date(`${ymd}T00:00:00`).toISOString();
@@ -464,15 +473,15 @@
       if (open) {
         box.innerHTML = `
           <div class="clock-row">
-            <div><p class="eyebrow">Clocked in</p><div class="clock-live" id="clockLive">${hm(clockMins(open))}</div>
+            <div><p class="eyebrow">Clocked in</p><div class="clock-live" id="clockLive">${hms(open)}</div>
               <div class="small muted">Since ${esc(clockTime(open.clock_in))}${localDay(open.clock_in) !== today() ? ` on ${esc(niceDate(localDay(open.clock_in)))}` : ""} · Today so far <span id="clockToday">${hm(doneToday + clockMins(open))}</span></div></div>
             <button type="button" class="clock-btn out" id="clockOut">Clock out</button>
           </div>`;
         state.clockTimer = setInterval(() => {
           if (!$("#clockLive")) return clearInterval(state.clockTimer);
-          $("#clockLive").textContent = hm(clockMins(open));
+          $("#clockLive").textContent = hms(open);
           $("#clockToday").textContent = hm(doneToday + clockMins(open));
-        }, 20000);
+        }, 1000);
         $("#clockOut").onclick = async (e) => {
           e.target.disabled = true;
           try {
@@ -607,11 +616,16 @@
     function draw() {
       const q = input.value.trim().toLowerCase();
       let html = "";
+      const mineAdmin = adminClientFor(state.form.user_id);
+      const adminBtn = mineAdmin ? `<button type="button" role="option" data-id="${mineAdmin.id}">${esc(mineAdmin.name)} <span class="muted small">· Harmony admin time</span></button>` : "";
       if (q.length < 2) {
-        if (recent.length) html = `<div class="group">Recent clients</div>` + recent.map((c) => `<button type="button" role="option" data-id="${c.id}">${esc(c.name)}${c.one_off ? ' <span class="badge oneoff">One-off</span>' : ""}</button>`).join("");
-        else html = `<div class="none">Type 2 or more letters to search.</div>`;
+        const rec = recent.filter((c) => !isAdminClient(c));
+        html = (adminBtn ? `<div class="group">Admin</div>${adminBtn}` : "") +
+          (rec.length ? `<div class="group">Recent clients</div>` + rec.map((c) => `<button type="button" role="option" data-id="${c.id}">${esc(c.name)}${c.one_off ? ' <span class="badge oneoff">One-off</span>' : ""}</button>`).join("") : "") ||
+          `<div class="none">Type 2 or more letters to search.</div>`;
+        if (!rec.length && adminBtn) html += `<div class="none">Type 2 or more letters to search clients.</div>`;
       } else {
-        const matches = state.lists.clients.filter((c) => c.active && (c.name.toLowerCase().includes(q) || (c.properties || []).some((p) => p.toLowerCase().includes(q)) || (c.qb_name || "").toLowerCase().includes(q)));
+        const matches = state.lists.clients.filter((c) => c.active && (!isAdminClient(c) || isAdmin() || (mineAdmin && c.id === mineAdmin.id)) && (c.name.toLowerCase().includes(q) || (c.properties || []).some((p) => p.toLowerCase().includes(q)) || (c.qb_name || "").toLowerCase().includes(q)));
         html = matches.length
           ? matches.slice(0, 40).map((c) => `<button type="button" role="option" data-id="${c.id}">${esc(c.name)}${c.one_off ? ' <span class="badge oneoff">One-off</span>' : ""}${c.properties && c.properties.length && c.properties[0] !== c.name ? ` <span class="muted small">· ${esc(c.properties.join(", "))}</span>` : ""}</button>`).join("")
           : `<div class="none">No client found</div>`;
@@ -1729,7 +1743,7 @@
         <div class="grid2">
           <div class="field"><label for="rcClient">Client <span class="req">*</span></label>
             <input id="rcClient" list="rcClientList" value="${esc(client ? client.name : f.clientTyped || "")}" placeholder="Start typing the client's name" autocomplete="off">
-            <datalist id="rcClientList">${state.lists.clients.filter((c) => c.active).map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
+            <datalist id="rcClientList">${state.lists.clients.filter((c) => c.active && !isAdminClient(c)).map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
           <div class="field"><label for="rcProperty">Property</label>
             <input id="rcProperty" list="rcPropList" value="${esc(f.property || "")}" placeholder="Optional">
             <datalist id="rcPropList">${(client ? client.properties || [] : []).map((p) => `<option value="${esc(p)}">`).join("")}</datalist></div>
