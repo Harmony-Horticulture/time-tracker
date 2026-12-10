@@ -64,6 +64,8 @@
     if (/time_clock_one_open/.test(msg)) return "You're already clocked in.";
     if (/time_clock_order/.test(msg)) return "Clock out has to be after clock in.";
     if (/time_clock_length/.test(msg)) return "One stretch can't be longer than 24 hours.";
+    if (/mileage_paid/.test(msg)) return "This trip has already been paid, so it can't be changed. Ask Krista or Kasey if something is wrong.";
+    if (/miles_check|mileage_miles_check/.test(msg)) return "Miles must be more than 0 and at most 1,000.";
     if (/duplicate key/i.test(msg)) return "That name is already on the list.";
     if (/does not exist|schema cache|PGRST20/i.test(msg)) return "The database isn't set up yet. Run supabase/01_schema.sql and 02_seed.sql in the Supabase SQL Editor (see docs/SETUP.md).";
     if (/Failed to fetch|NetworkError/i.test(msg)) return "Can't reach the database. Check your internet connection and try again.";
@@ -71,6 +73,32 @@
   }
 
   const numOrNull = (v) => (v === "" || v == null || isNaN(Number(v)) ? null : Number(v));
+
+  // ---------- mileage ----------
+  const TRIP_SELECT = "*, client:clients(name), person:profiles!mileage_user_id_fkey(full_name,email)";
+  // Miles actually paid for: a round trip counts twice
+  const tripMiles = (t) => Number(t.miles || 0) * (t.round_trip ? 2 : 1);
+  function normalizeTrip(t, currentRate) {
+    const rate = t.rate == null ? currentRate : Number(t.rate);
+    const total = tripMiles(t);
+    return {
+      ...t, client: undefined, person: undefined,
+      miles: Number(t.miles), rate: rate == null ? null : Number(rate),
+      total_miles: total, amount: rate == null ? null : Math.round(total * rate * 100) / 100,
+      client_name: (t.client && t.client.name) || "",
+      where: (t.client && t.client.name) || t.place || "",
+      person_name: (t.person && (t.person.full_name || t.person.email)) || "",
+    };
+  }
+  function validateTrip(t) {
+    const m = Number(t.miles);
+    if (!t.trip_date) throw new Error("Pick the date of the trip.");
+    if (!t.client_id && !(t.place || "").trim()) throw new Error("Say where you went.");
+    if (!(m > 0 && m <= 1000)) throw new Error("Miles must be more than 0 and at most 1,000.");
+    if ((t.note || "").length > 300) throw new Error("Keep the note under 300 characters.");
+  }
+  const tripRow = (t) => ({ trip_date: t.trip_date, client_id: t.client_id || null, place: t.client_id ? null : (t.place || "").trim() || null,
+    miles: Math.round(Number(t.miles) * 10) / 10, round_trip: !!t.round_trip, note: (t.note || "").trim() || null });
 
   // ---------- receipts and bills ----------
   const RECEIPT_SELECT = "*, client:clients(name,qb_name,one_off), person:profiles!receipts_user_id_fkey(full_name,email)";
@@ -423,6 +451,40 @@
         return data;
       },
 
+      // ---------- mileage (supabase/10_mileage.sql) ----------
+      async mileageRate() {
+        const row = await check(await sb.from("mileage_settings").select("rate").eq("id", 1).maybeSingle());
+        return row && row.rate != null ? Number(row.rate) : null;
+      },
+      async saveMileageRate(rate) {
+        await check(await sb.from("mileage_settings").update({ rate: numOrNull(rate), updated_at: new Date().toISOString() }).eq("id", 1));
+      },
+      async listTrips(f = {}) {
+        const rate = await this.mileageRate().catch(() => null);
+        let q = sb.from("mileage").select(TRIP_SELECT).order("trip_date", { ascending: false }).order("created_at", { ascending: false });
+        if (f.userId) q = q.eq("user_id", f.userId);
+        if (f.from) q = q.gte("trip_date", f.from);
+        if (f.to) q = q.lte("trip_date", f.to);
+        if (f.paid === "paid") q = q.not("paid_at", "is", null);
+        if (f.paid === "unpaid") q = q.is("paid_at", null);
+        return (await check(await q.limit(2000))).map((t) => normalizeTrip(t, rate));
+      },
+      async saveTrip(t) {
+        validateTrip(t);
+        const row = tripRow(t);
+        if (t.id) { await check(await sb.from("mileage").update(row).eq("id", t.id)); return t.id; }
+        const data = await check(await sb.from("mileage").insert(row).select("id").single());
+        return data.id;
+      },
+      async deleteTrip(id) {
+        const data = await check(await sb.from("mileage").delete().eq("id", id).select("id"));
+        if (!data || !data.length) throw new Error("This trip has already been paid, so it can't be deleted.");
+      },
+      async markTripsPaid(ids, paid) {
+        const user = (await sb.auth.getUser()).data.user;
+        await check(await sb.from("mileage").update(paid ? { paid_at: new Date().toISOString(), paid_by: user && user.id } : { paid_at: null, paid_by: null }).in("id", ids));
+      },
+
       // ---------- clock in and out ----------
       async listClock(f = {}) {
         let q = sb.from("time_clock").select("*").order("clock_in", { ascending: false });
@@ -521,6 +583,17 @@
     [["Admin - Harmony", "Office and admin work for Harmony itself"], ["Admin - Client", "Admin work for a client: calls, emails, scheduling, paperwork"]].forEach(([name, help], i) => {
       if (!db.serviceTypes.some((s) => s.name === name)) db.serviceTypes.push({ id: ++db.nextId, name, help_text: help, qb_item: "Admin", billable: false, sort_order: 900 + i, active: true, for_person: "", rate: null });
     });
+    if (!db.trips) { // a few sample trips so the Mileage page has something to show
+      const day = (n) => { const x = new Date(); x.setDate(x.getDate() - n); return iso(x); };
+      const c = (i) => (db.clients[i] ? db.clients[i].id : null);
+      const t = (user, n, client, place, miles, rt, note) => ({ id: uid(), user_id: user, trip_date: day(n), client_id: client, place, miles, round_trip: rt, note, rate: 0.725, paid_at: null, paid_by: null, created_at: new Date(Date.now() - n * 86400000).toISOString() });
+      db.trips = [
+        t("u-robbie", 1, c(3), null, 14.2, true, null),
+        t("u-robbie", 3, null, "Armstrong Garden Centers", 8.5, false, "Picked up annuals"),
+        t("u-stephanie", 2, c(1), null, 22, true, null),
+        t("u-stephanie", 5, c(8), null, 11.4, false, "Straight from the last job"),
+      ];
+    }
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* ignore */ } };
     save();
     const nextId = () => ++db.nextId;
@@ -885,6 +958,47 @@
         return { ok: true, demo: true }; // demo mode doesn't send email
       },
 
+      // ---------- mileage ----------
+      async mileageRate() {
+        return db.mileageRate === undefined ? 0.725 : db.mileageRate;
+      },
+      async saveMileageRate(rate) {
+        if (!isAdmin()) throw new Error("You don't have permission to do that.");
+        db.mileageRate = numOrNull(rate); save();
+      },
+      async listTrips(f = {}) {
+        db.trips = db.trips || [];
+        const rate = await this.mileageRate();
+        return db.trips.filter((t) => (isAdmin() || t.user_id === currentId) && (!f.userId || t.user_id === f.userId) &&
+          (!f.from || t.trip_date >= f.from) && (!f.to || t.trip_date <= f.to) &&
+          (f.paid !== "paid" || t.paid_at) && (f.paid !== "unpaid" || !t.paid_at))
+          .sort((a, b) => (a.trip_date === b.trip_date ? (a.created_at < b.created_at ? 1 : -1) : a.trip_date < b.trip_date ? 1 : -1))
+          .map((t) => normalizeTrip({ ...t, client: db.clients.find((c) => c.id === t.client_id) || null, person: db.people.find((p) => p.id === t.user_id) || null }, rate));
+      },
+      async saveTrip(t) {
+        db.trips = db.trips || [];
+        validateTrip(t);
+        const row = tripRow(t);
+        if (t.id) {
+          const x = db.trips.find((y) => y.id === t.id);
+          if (!x) throw new Error("That trip isn't there any more.");
+          if (x.paid_at && !isAdmin()) throw new Error(friendlyError({ message: "mileage_paid" }));
+          Object.assign(x, row, { updated_at: new Date().toISOString() }); save(); return x.id;
+        }
+        const x = { id: uid(), user_id: currentId, ...row, rate: await this.mileageRate(), paid_at: null, paid_by: null, created_at: new Date().toISOString() };
+        db.trips.push(x); save(); return x.id;
+      },
+      async deleteTrip(id) {
+        const x = (db.trips || []).find((y) => y.id === id);
+        if (x && x.paid_at && !isAdmin()) throw new Error("This trip has already been paid, so it can't be deleted.");
+        db.trips = (db.trips || []).filter((y) => y.id !== id); save();
+      },
+      async markTripsPaid(ids, paid) {
+        if (!isAdmin()) throw new Error("You don't have permission to do that.");
+        (db.trips || []).forEach((t) => { if (ids.includes(t.id)) { t.paid_at = paid ? new Date().toISOString() : null; t.paid_by = paid ? currentId : null; } });
+        save();
+      },
+
       // ---------- clock in and out ----------
       async listClock(f = {}) {
         db.clock = db.clock || [];
@@ -919,4 +1033,5 @@
 
   window.Store = LIVE ? makeLiveStore() : makeDemoStore();
   window.Store.friendlyError = friendlyError;
+  window.Store.tripMiles = tripMiles;
 })();

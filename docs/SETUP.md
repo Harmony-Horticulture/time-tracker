@@ -118,6 +118,11 @@ The **Mark complete** button in the emails opens the app on that receipt and ask
 
 That person gets a **Clock in** / **Clock out** button at the top of **Log time**, with a running timer that follows them across devices. After clocking out, **Log this time** fills in the hours (to the nearest quarter hour) and the date. **My time** shows each day's punches and totals, and **Add a missed punch** or **Edit** fixes a forgotten one. Clock punches are separate from time entries and never go to QuickBooks.
 
+## 12. Mileage
+
+1. In the SQL Editor, run [`supabase/10_mileage.sql`](../supabase/10_mileage.sql). Safe to run more than once. It starts the rate at the 2026 IRS business rate, 72.5¢ a mile.
+2. Each January, when the IRS posts the new rate, an admin updates it in **Mileage > Everyone's mileage > Rate per mile**. Trips already saved keep the rate they were saved with.
+
 ---
 
 ## Put the app on your phone

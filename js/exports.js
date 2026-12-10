@@ -655,5 +655,48 @@
     await download(wb, `Harmony Horticulture Reimbursable Receipts ${from || "start"} to ${to || "today"}.xlsx`);
   }
 
-  window.Exports = { exportEntries, exportYear, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
+
+  // Mileage: a summary per person, then every trip
+  async function exportMileage(trips, { from, to, title }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const list = trips.slice().sort((a, b) => (a.person_name || "").localeCompare(b.person_name || "") || a.trip_date.localeCompare(b.trip_date));
+    const people = Array.from(new Set(list.map((t) => t.person_name)));
+    const sum = (arr, k) => arr.reduce((n, t) => n + (t[k] || 0), 0);
+    const range = `${from} to ${to}`;
+    await brandedSheet(wb, used, {
+      name: "Summary", title: title || "Mileage", subtitle: range,
+      columns: [
+        { header: "Person", key: "person", width: 24 },
+        { header: "Trips", key: "count", width: 8, align: "right" },
+        { header: "Miles", key: "miles", width: 10, numFmt: "#,##0.0", align: "right" },
+        { header: "Amount", key: "amount", width: 12, numFmt: MONEY, align: "right" },
+        { header: "Not paid yet", key: "unpaid", width: 13, numFmt: MONEY, align: "right" },
+      ],
+      rows: people.map((p) => { const mine = list.filter((t) => t.person_name === p); return { person: p, count: mine.length, miles: sum(mine, "total_miles"), amount: sum(mine, "amount"), unpaid: sum(mine.filter((t) => !t.paid_at), "amount") }; }),
+      totals: { person: "Total", count: list.length, miles: sum(list, "total_miles"), amount: sum(list, "amount"), unpaid: sum(list.filter((t) => !t.paid_at), "amount") },
+      emptyText: "No trips in this range.",
+    });
+    await brandedSheet(wb, used, {
+      name: "Trips", title: "Every trip", subtitle: range,
+      columns: [
+        { header: "Person", key: "person", width: 20 },
+        { header: "Date", key: "date", width: 12, numFmt: DATE },
+        { header: "Where", key: "where", width: 28, wrap: true },
+        { header: "Miles", key: "miles", width: 9, numFmt: "#,##0.0", align: "right" },
+        { header: "Round trip", key: "rt", width: 10 },
+        { header: "Miles paid", key: "total", width: 10, numFmt: "#,##0.0", align: "right" },
+        { header: "Rate", key: "rate", width: 9, numFmt: "$0.000", align: "right" },
+        { header: "Amount", key: "amount", width: 11, numFmt: MONEY, align: "right" },
+        { header: "Paid", key: "paid", width: 12, numFmt: DATE },
+        { header: "Note", key: "note", width: 30, wrap: true },
+      ],
+      rows: list.map((t) => ({ person: t.person_name, date: fmtDate(t.trip_date), where: t.where, miles: t.miles, rt: t.round_trip ? "Yes" : "No", total: t.total_miles, rate: t.rate, amount: t.amount, paid: t.paid_at ? new Date(t.paid_at) : null, note: t.note || "" })),
+      totals: { person: "Total", total: sum(list, "total_miles"), amount: sum(list, "amount") },
+      emptyText: "No trips in this range.",
+    });
+    await download(wb, `${title || "Mileage"} ${range}.xlsx`);
+  }
+
+  window.Exports = { exportMileage, exportEntries, exportYear, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
 })();
