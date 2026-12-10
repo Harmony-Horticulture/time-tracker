@@ -232,3 +232,9 @@ a.btn.secondary, label.btn.secondary { background: var(--white); color: var(--te
 .clock-head h2 { margin: 0; }
 .clock-punch { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 @media (max-width: 600px) { .clock-btn { width: 100%; } }
+
+/* "My earlier entries" on Log time: opens and closes */
+details.history > summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 10px; }
+details.history > summary::-webkit-details-marker { display: none; }
+details.history > summary::before { content: "▸"; color: var(--pink); font-size: 1.1rem; transition: transform 0.15s; display: inline-block; }
+details.history[open] > summary::before { transform: rotate(90deg); }

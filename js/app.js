@@ -651,7 +651,11 @@
           ${editing ? `<button type="button" class="secondary" id="cancelEdit">Cancel</button>` : `<button type="button" class="secondary" id="clearForm">Clear</button>`}
         </div>
       </div>
-      ${editing ? "" : `<div class="card"><h2>Today</h2><div id="todayList" class="muted">Loading…</div></div>`}
+      ${editing ? "" : `<div class="card"><h2>Today</h2><div id="todayList" class="muted">Loading…</div></div>
+      <details class="card history" id="pastCard"${localStorage.getItem("hh_past_open") === "1" ? " open" : ""}>
+        <summary><h2 style="display:inline;margin:0">My earlier entries</h2> <span class="small muted" id="pastHint">tap to open</span></summary>
+        <div id="pastList" class="muted" style="margin-top:12px">Loading…</div>
+      </details>`}
     `;
 
     // Who (admin)
@@ -1045,6 +1049,31 @@
       box.classList.remove("muted");
       box.innerHTML = rows.length ? rows.map((e) => entryHTML(e, true)).join("") : `<p class="muted">Nothing logged yet.</p>`;
       wireEntryButtons(box, rows, "log");
+    } catch (e) { box.textContent = S.friendlyError(e); }
+    renderPastList();
+  }
+
+  // Everything before the day shown above, newest first, in a section that opens and closes
+  async function renderPastList() {
+    const card = $("#pastCard");
+    if (!card) return;
+    card.ontoggle = () => { try { localStorage.setItem("hh_past_open", card.open ? "1" : "0"); } catch (e) { /* ignore */ } $("#pastHint").textContent = card.open ? "tap to close" : "tap to open"; };
+    $("#pastHint").textContent = card.open ? "tap to close" : "tap to open";
+    const box = $("#pastList");
+    const shown = state.form.entry_date || today();
+    const days = state.pastDays || 60;
+    try {
+      const rows = (await S.listEntries({ userId: state.form.user_id, from: addDays(today(), -days), to: today() })).filter((e) => e.entry_date !== shown);
+      if (!$("#pastList")) return;
+      box.classList.remove("muted");
+      const byDay = new Map();
+      rows.sort((a, b) => (a.entry_date < b.entry_date ? 1 : a.entry_date > b.entry_date ? -1 : 0)).forEach((e) => { if (!byDay.has(e.entry_date)) byDay.set(e.entry_date, []); byDay.get(e.entry_date).push(e); });
+      box.innerHTML = (byDay.size ? Array.from(byDay).map(([d, list]) => `
+        <div class="day" style="margin-bottom:14px"><div class="day-head"><h3>${esc(niceDate(d, { weekday: "long", month: "short", day: "numeric", year: d.slice(0, 4) === today().slice(0, 4) ? undefined : "numeric" }))}</h3><span class="hrs">${fmtH(sumH(list))} h</span></div>
+        ${list.map((e) => entryHTML(e, true)).join("")}</div>`).join("") : `<p class="muted">Nothing logged in the last ${days} days.</p>`) +
+        `<div class="btn-row" style="margin-top:12px"><button type="button" class="secondary small" id="pastMore">Show older entries</button></div>`;
+      wireEntryButtons(box, rows, "log");
+      $("#pastMore").onclick = () => { state.pastDays = days + 90; renderPastList(); };
     } catch (e) { box.textContent = S.friendlyError(e); }
   }
 
