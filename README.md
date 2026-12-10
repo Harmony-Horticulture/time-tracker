@@ -19,6 +19,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Opens the **SOPs** library from the menu: every SOP to read on screen or download as a PDF (it lives in the report-building app, same login)
 
 **Admins**
+- **Not billed yet** (top of Time reports): billable hours not yet in a QuickBooks file and billable receipts not yet marked billed, with how many are more than 2 weeks old. **Show this time** and **Open in Receipts** jump straight to them
 - **Time reports:** all time filtered by date range, person, client, and whether it's in a QuickBooks file yet
 - Edit anyone's entry (every change is kept in the entry's history), and unlock entries that are already in a QuickBooks file
 - Download: the filtered list, **Time by person** (summary tab plus one tab per person, people with no time show 0), a **client summary** of time and materials (one client, or every client with one tab each), and a **QuickBooks file** in the same columns as the QuickBooks bill sheet (Product/Service, Description, Qty, Customer). Entries go into a QuickBooks file only once, and anything that can't be billed yet is listed on a "Held back" tab

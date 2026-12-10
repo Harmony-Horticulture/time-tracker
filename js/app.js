@@ -259,6 +259,7 @@
   function go(view) {
     if (!navItems().some((i) => i.id === view)) view = "log";
     state.view = view;
+    if (view === "review") state.unbilled = null; // fresh "Not billed yet" numbers each time the page is opened
     $$(".view").forEach((v) => v.classList.toggle("hidden", v.id !== "view-" + view));
     renderNav();
     ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists, receipts: renderReceipts, mileage: renderMileage })[view]();
@@ -1192,6 +1193,57 @@
   function reviewDefaults() {
     return { from: monthStart(), to: today(), userId: "", clientId: "", status: "" };
   }
+  // ---------- Not billed yet: billable time and receipts that haven't reached a client invoice ----------
+  async function drawUnbilled(force) {
+    const box = $("#rvUnbilled");
+    if (!box) return;
+    const fresh = state.unbilled && Date.now() - state.unbilled.at < 5 * 60000;
+    if (!fresh || force) {
+      try {
+        const [entries, receipts] = await Promise.all([S.listEntries({ notExported: true }), S.listReceipts({}).catch(() => [])]);
+        state.unbilled = {
+          at: Date.now(),
+          time: entries.filter((e) => e.service_billable),
+          rc: receipts.filter((r) => r.cost_type === "billable" && !r.billed_at && r.status !== "duplicate"),
+        };
+      } catch (e) { box.innerHTML = `<h2 style="margin-top:0">Not billed yet</h2><p class="error-text">${esc(S.friendlyError(e))}</p>`; return; }
+    }
+    if (!$("#rvUnbilled")) return;
+    const u = state.unbilled;
+    const old = addDays(today(), -14);
+    const oldTime = u.time.filter((e) => e.entry_date < old);
+    const oldRc = u.rc.filter((r) => r.purchase_date < old);
+    const rcSum = u.rc.reduce((n, r) => n + (Number(r.amount) || 0), 0);
+    const oldest = u.time.reduce((m, e) => (!m || e.entry_date < m ? e.entry_date : m), "");
+    const late = (n, what) => (n ? `<div class="small" style="color:var(--pink);font-weight:600;margin-top:4px">${n} ${what} more than 2 weeks old</div>` : `<div class="small muted" style="margin-top:4px">Nothing older than 2 weeks</div>`);
+    box.innerHTML = `
+      <h2 style="margin-top:0">Not billed yet</h2>
+      <p class="small muted" style="margin-top:0">Billable work that hasn't reached a client invoice. Aim to keep both of these close to zero each week.</p>
+      ${!u.time.length && !u.rc.length ? `<p><strong>All caught up.</strong> Every billable hour is in a QuickBooks file and every billable receipt is marked billed.</p>` : `
+      <div class="stat-row" style="margin-bottom:0">
+        <div class="stat">
+          <div class="label">Billable time not in a QuickBooks file</div>
+          <div class="num">${fmtH(sumH(u.time))} hours</div>
+          <div class="small muted">${u.time.length} ${u.time.length === 1 ? "entry" : "entries"}</div>
+          ${late(oldTime.length, oldTime.length === 1 ? "entry is" : "entries are")}
+          ${u.time.length ? `<button type="button" class="secondary small" id="ubTime" style="margin-top:10px">Show this time</button>` : ""}
+        </div>
+        <div class="stat">
+          <div class="label">Billable receipts not billed to a client</div>
+          <div class="num">${money(rcSum)}</div>
+          <div class="small muted">${u.rc.length} ${u.rc.length === 1 ? "receipt" : "receipts"}</div>
+          ${late(oldRc.length, oldRc.length === 1 ? "receipt is" : "receipts are")}
+          ${u.rc.length ? `<button type="button" class="secondary small" id="ubRc" style="margin-top:10px">Open in Receipts</button>` : ""}
+        </div>
+      </div>`}`;
+    if ($("#ubTime")) $("#ubTime").onclick = () => { state.review = { ...reviewDefaults(), from: oldest, to: today(), status: "open" }; renderReview(); };
+    if ($("#ubRc")) $("#ubRc").onclick = () => {
+      if (!state.rc) state.rc = { tab: "queue", form: null, queue: {}, all: null };
+      state.rc.tab = "queue";
+      state.rc.queue = { status: "", type: "unbilled", userId: "", clientId: "", from: "", to: "", dupsOnly: false };
+      go("receipts");
+    };
+  }
   async function renderReview() {
     if (!isAdmin()) return;
     const el = $("#view-review");
@@ -1200,6 +1252,7 @@
     const client = clientById(r.clientId);
     el.innerHTML = `
       <div class="page-head"><div><p class="eyebrow">Admin · download reports and the QuickBooks file</p><h1>Time reports</h1></div></div>
+      <div class="card" id="rvUnbilled"><h2 style="margin-top:0">Not billed yet</h2><p class="muted">Checking…</p></div>
       <div class="card">
         <div class="grid4">
           <div class="field"><label for="rvFrom">From</label><input type="date" id="rvFrom" value="${esc(r.from)}"></div>
@@ -1231,6 +1284,7 @@
       </div>`;
 
     const reload = () => { renderReview(); };
+    drawUnbilled();
     $("#rvFrom").onchange = (e) => { r.from = e.target.value; reload(); };
     $("#rvTo").onchange = (e) => { r.to = e.target.value; reload(); };
     $("#rvPerson").onchange = (e) => { r.userId = e.target.value; reload(); };
@@ -1282,7 +1336,7 @@
       const ids = selected();
       if (!ids.length) return toast("Tick the entries to unlock first.");
       if (!(await confirmBox("Unlock entries?", "The person will be able to change these entries again, and they'll go into the next QuickBooks file again. Only do this if you'll fix them in QuickBooks too.", "Unlock"))) return;
-      try { await S.unlock(ids); toast(`${ids.length} unlocked.`); reload(); } catch (e) { fail(e); }
+      try { await S.unlock(ids); state.unbilled = null; toast(`${ids.length} unlocked.`); reload(); } catch (e) { fail(e); }
     };
     $("#rvExport").onclick = () => Exports.exportEntries(rows, {
       title: "Time review", withPerson: true,
@@ -1356,7 +1410,7 @@
           const rows = await S.listEntries({ from, to, notExported: !again });
           const { sent, held } = await Exports.exportQuickBooks(rows, { from, to });
           const fresh = sent.filter((e) => !e.qb_exported_at);
-          if (fresh.length) await S.markExported(fresh.map((e) => e.id));
+          if (fresh.length) { await S.markExported(fresh.map((e) => e.id)); state.unbilled = null; }
           close();
           toast(`${sent.length} entries in the file${held.length ? `, ${held.length} held back (see the "Held back" tab)` : ""}.`);
           if (state.view === "review") renderReview();
