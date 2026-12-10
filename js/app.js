@@ -625,7 +625,7 @@
           `<div class="none">Type 2 or more letters to search.</div>`;
         if (!rec.length && adminBtn) html += `<div class="none">Type 2 or more letters to search clients.</div>`;
       } else {
-        const matches = state.lists.clients.filter((c) => c.active && (!isAdminClient(c) || (mineAdmin && c.id === mineAdmin.id)) && (c.name.toLowerCase().includes(q) || (c.properties || []).some((p) => p.toLowerCase().includes(q)) || (c.qb_name || "").toLowerCase().includes(q)));
+        const matches = state.lists.clients.filter((c) => c.active && (!isAdminClient(c) || isAdmin() || (mineAdmin && c.id === mineAdmin.id)) && (c.name.toLowerCase().includes(q) || (c.properties || []).some((p) => p.toLowerCase().includes(q)) || (c.qb_name || "").toLowerCase().includes(q)));
         html = matches.length
           ? matches.slice(0, 40).map((c) => `<button type="button" role="option" data-id="${c.id}">${esc(c.name)}${c.one_off ? ' <span class="badge oneoff">One-off</span>' : ""}${c.properties && c.properties.length && c.properties[0] !== c.name ? ` <span class="muted small">· ${esc(c.properties.join(", "))}</span>` : ""}</button>`).join("")
           : `<div class="none">No client found</div>`;
