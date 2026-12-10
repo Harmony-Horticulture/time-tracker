@@ -15,6 +15,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Edits or deletes their own entries until they go into a QuickBooks file
 - Downloads their own time as a branded Excel file
 - **Clock in / Clock out** at the top of Log time, for everyone: clock in when starting a task or arriving at a property; clocking out fills the hours (nearest quarter hour) and date into the form, and they pick the client, service and description. Punches show on My time
+- **Clocked time not logged yet**: after clocking out a box says the hours aren't logged until the entry is saved. Any clock stretch with hours not saved as a time entry shows a pink reminder at the top of every page (Log it now, or Not work time) and a "not logged" tag in the clock history. Clocked time split between clients keeps the rest filled in after each save. Admins see everyone's on Time reports under Clocked but not logged
 - **Receipts:** sends in every receipt or invoice with a photo, scan or PDF: vendor, total (or a return/credit), date of purchase (today unless changed), the card it was paid with (Stephanie's card, Kasey's card, another card, paid personally, or an invoice not paid yet), an optional **Reimbursable** box, the client (Billable or Estimated job) or **Field/Office Supplies**, and the reason for the purchase. Their name and the time are added automatically. Before saving it warns if it looks like one anyone already sent in. People can edit or delete their own until an admin has dealt with it
 - **Split between clients:** one receipt can be split across several clients, with an amount, Billable or Estimated job, and its own reason for the purchase for each. The amounts must add up to the total. Each client's part is billed on its own, and marking one part complete in QuickBooks marks them all. An optional **Note for invoicing** travels with the receipt to the review queue, the reports and the morning email
 - **Receipts in a spreadsheet:** everyone can download their own receipts for a year from My receipts, and admins can download everyone's (or one person's) for any dates from Receipts > Reports. Edit the sheet in Excel and use **Upload changes**: the app shows every change first, then saves it. People can only change their own receipts that the office hasn't handled yet.
@@ -65,6 +66,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/05_fix_access.sql` | Lets signed-in people reach the tables and makes sure there's an admin |
 | `supabase/07_receipts.sql` | Receipts and bills, their photo folder, history and email settings |
 | `supabase/08_time_clock.sql` | Clock in and out: punches, and the per-person on/off switch |
+| `supabase/12_clock_logged.sql` | Clocked time not logged yet: hours saved per clock stretch, and Not work time |
 | `supabase/09_admin_time.sql` | An "Admin - Name" client for each person, and the Admin - Harmony / Admin - Client services |
 | `supabase/10_mileage.sql` | Mileage log: trips, the rate per mile, and paid trips locked |
 | `supabase/11_receipt_splits.sql` | Split receipts between clients, and the note for invoicing |
