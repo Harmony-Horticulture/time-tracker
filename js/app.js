@@ -855,11 +855,17 @@
           <div class="field"><label for="myTo">To</label><input type="date" id="myTo" value="${today()}"></div>
         </div>
         <button type="button" id="myDownload">Download Excel</button>
+      </div>
+      <div class="card">
+        <h2>My time card for the year</h2>
+        <p class="small muted" style="margin-top:0">One Excel file per year with a tab for each month. Fix anything here in the app, then download it again for an up-to-date copy.</p>
+        <div class="btn-row"><select id="myYear" style="width:auto">${yearOptions()}</select><button type="button" id="myYearDl">Download time card</button></div>
       </div>`;
     $("#wkPrev").onclick = () => { state.weekStart = addDays(ws, -7); renderMyTime(); };
     $("#wkNext").onclick = () => { state.weekStart = addDays(ws, 7); renderMyTime(); };
     $("#wkThis").onclick = () => { state.weekStart = mondayOf(today()); renderMyTime(); };
     if (clockOn()) renderClockHistory(ws, we);
+    $("#myYearDl").onclick = () => downloadYear(state.me, $("#myYear").value);
     $("#myDownload").onclick = async () => {
       const from = $("#myFrom").value, to = $("#myTo").value;
       try {
@@ -892,6 +898,39 @@
       $("#weekDays").innerHTML = html;
       wireEntryButtons($("#weekDays"), rows, "mytime");
     } catch (e) { $("#weekDays").textContent = S.friendlyError(e); }
+  }
+
+  // Yearly time card (one workbook per person per year). Clock punches only go in your own.
+  function yearOptions() {
+    const y = new Date().getFullYear();
+    return [y, y - 1, y - 2].map((v) => `<option value="${v}">${v}</option>`).join("");
+  }
+  async function downloadYear(person, year) {
+    try {
+      const rows = await S.listEntries({ userId: person.id, from: `${year}-01-01`, to: `${year}-12-31` });
+      const clock = person.id === state.me.id && clockOn()
+        ? await S.listClock({ userId: person.id, from: new Date(Number(year), 0, 1).toISOString(), to: new Date(Number(year) + 1, 0, 1).toISOString() })
+        : null;
+      await Exports.exportYear(rows, { person: person.full_name || person.email, year, clock });
+    } catch (e) { fail(e); }
+  }
+  function yearCardModal() {
+    modal(`
+      <h2>Yearly time card</h2>
+      <p class="small muted">One Excel file for one person and one year, with a tab for each month.</p>
+      <div class="grid2">
+        <div class="field"><label for="ycPerson">Person</label><select id="ycPerson">${state.profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
+        <div class="field"><label for="ycYear">Year</label><select id="ycYear">${yearOptions()}</select></div>
+      </div>
+      <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Download</button></div>`,
+    (m, close) => {
+      $("[data-close]", m).onclick = close;
+      $("[data-go]", m).onclick = async () => {
+        const p = state.profiles.find((x) => x.id === $("#ycPerson", m).value);
+        await downloadYear(p, $("#ycYear", m).value);
+        close();
+      };
+    });
   }
 
   // =====================================================================
@@ -931,6 +970,7 @@
           <span style="flex:1"></span>
           <button type="button" class="secondary" id="rvExport">Download this list</button>
           <button type="button" class="secondary" id="rvByPerson">Time by person</button>
+          <button type="button" class="secondary" id="rvYear">Yearly time card</button>
           <button type="button" class="secondary" id="rvClientSum">Client summary</button>
           <button type="button" id="rvQB">QuickBooks file</button>
         </div>
@@ -997,6 +1037,7 @@
       filename: `Harmony Horticulture Time ${r.from} to ${r.to}.xlsx`,
     }).catch(fail);
     $("#rvByPerson").onclick = () => byPersonModal();
+    $("#rvYear").onclick = () => yearCardModal();
     $("#rvClientSum").onclick = async () => {
       try {
         if (client) {
