@@ -97,15 +97,19 @@ It needs one small server function in Supabase, set up once:
 
 Only active admins can use it. The function checks who's asking before it does anything, and the key that can change passwords stays inside Supabase.
 
-## 10. Turn on Receipts (receipts and vendor bills)
+## 10. Turn on Receipts (receipts and invoices)
 
-The **Receipts** page lets everyone send in a receipt or vendor bill with a photo or PDF, tagged with its client and whether it's Billable, an Estimated job or Overhead. Admins get a review queue, duplicate warnings and reports. Nothing goes to QuickBooks: you key each one in and tick **Entered in QuickBooks**.
+The **Receipts** page lets everyone send in a receipt or invoice with a photo, scan or PDF: the card it was paid with (or paid personally, with a Reimbursable box), the client (Billable or Estimated job) or Field/Office Supplies, and the reason for the purchase. Their name and the time are added automatically. Admins get a review queue, duplicate warnings, Copy for QuickBooks, Mark complete and reports. Nothing goes to QuickBooks.
 
-1. In Supabase, open **SQL Editor > New query**, paste [`supabase/07_receipts.sql`](../supabase/07_receipts.sql) and click **Run**. It adds the receipts tables, the private **receipts** folder for photos, and the security rules. It's safe to run more than once.
-2. To get an email for every new receipt: go to **Edge Functions > Deploy a new function > Via Editor**, name it `receipt-notify`, paste [`supabase/functions/receipt-notify/index.ts`](../supabase/functions/receipt-notify/index.ts) and click **Deploy**. Leave **Verify JWT** on. It uses the same `GMAIL_APP_PASSWORD` secret as the report app's `send-report` function, so if reports already email clients there's nothing else to add.
-3. In the app, open **Receipts > Email settings** and check the email addresses there. It starts with Krista's sign-in email if her account is an admin.
+1. In Supabase, open **SQL Editor > New query**, paste [`supabase/07_receipts.sql`](../supabase/07_receipts.sql) and click **Run**. It adds the receipts tables, the private **receipts** folder for photos, and the security rules. Safe to run more than once.
+2. **Morning summary** (one email a day at 7 AM Arizona time with the day before's receipts, photos attached):
+   - Make up a long random password (for example from a password manager). In **Edge Functions > Secrets**, add it as `DIGEST_KEY`. `GMAIL_APP_PASSWORD` should already be there from the report app.
+   - **Edge Functions > Deploy a new function > Via Editor**, name it `receipt-digest`, paste [`supabase/functions/receipt-digest/index.ts`](../supabase/functions/receipt-digest/index.ts), turn **Verify JWT off** (the function checks `DIGEST_KEY` itself) and click **Deploy**.
+   - In the SQL Editor, run the commented block at the end of `07_receipts.sql` with the same password and your project address filled in. It turns on `pg_cron` and `pg_net` and schedules the summary.
+3. **Email per receipt** (optional, off unless turned on in the app): deploy [`supabase/functions/receipt-notify/index.ts`](../supabase/functions/receipt-notify/index.ts) as `receipt-notify` with **Verify JWT** on.
+4. In the app, open **Receipts > Settings**: check the email addresses, the company cards (name and last 4) and which emails are on.
 
-The email has the details and the photo or PDF attached, warns when it looks like a duplicate, and replying to it goes to the person who sent the receipt in. Nobody is emailed about a receipt they sent in themselves.
+The **Mark complete** button in the emails opens the app on that receipt and asks to confirm, so an email scanner following the link can't mark anything by itself.
 
 ---
 

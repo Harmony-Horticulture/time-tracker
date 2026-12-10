@@ -1,0 +1,167 @@
+// =====================================================================
+// receipt-digest: the morning summary. Emails everyone on Receipts >
+// Settings a list of every receipt and invoice sent in the day before
+// (Arizona time), with each photo or PDF attached, the details laid out to
+// copy into QuickBooks, and a Mark complete button for each one.
+//
+// Runs every day at 7 AM Arizona time from a Supabase cron job (see
+// supabase/07_receipts.sql and docs/SETUP.md). No email on a day when
+// nothing came in.
+//
+// Secrets (Edge Functions > Secrets):
+//   DIGEST_KEY           a long random password; the cron job sends the same one
+//   GMAIL_APP_PASSWORD   the same one send-report and receipt-notify use
+// Optional:
+//   GMAIL_USER           sending mailbox (default accounting@harmonyhorticulture.com)
+//   TIME_TRACKER_URL     default https://harmony-horticulture.github.io/time-tracker/
+//
+// POST body (all optional): { "date": "2026-12-09" } for a given day,
+// { "force": true } to send again for a day already sent.
+// =====================================================================
+import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+import nodemailer from "npm:nodemailer@6.9.16";
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const esc = (s: unknown) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+const money = (n: number) => (n < 0 ? "-" : "") + "$" + Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const ymd = (s: string) => { const [y, m, d] = s.split("-").map(Number); return { y, m, d }; };
+const usDate = (s: string | null) => { if (!s) return ""; const { y, m, d } = ymd(s); return `${String(m).padStart(2, "0")}/${String(d).padStart(2, "0")}/${y}`; };
+const longDate = (s: string) => { const { y, m, d } = ymd(s); return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC" }); };
+const azTime = (iso: string) => new Date(iso).toLocaleString("en-US", { timeZone: "America/Phoenix", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const TYPE: Record<string, string> = { billable: "Billable", estimated: "Estimated job", overhead: "Field/Office Supplies" };
+const PAID: Record<string, string> = { card: "Company card", personal: "Paid personally", account: "Invoice to pay" };
+// deno-lint-ignore no-explicit-any
+const paidText = (r: any) => (r.paid_with === "card" ? `${r.card_name || "Company card"}${r.card_last4 ? " " + r.card_last4 : ""}` : PAID[r.paid_with] || r.paid_with);
+const vendorKey = (v: string) => String(v || "").toLowerCase().replace(/#\s*\d+/g, " ").replace(/\b(the|inc|llc|co|corp|company|ltd|of)\b/g, " ").replace(/[^a-z0-9]+/g, "");
+const sameVendor = (a: string, b: string) => { const x = vendorKey(a), y = vendorKey(b); if (!x || !y) return false; if (x === y) return true; const s = x.length < y.length ? x : y, l = x.length < y.length ? y : x; return s.length >= 4 && l.startsWith(s); };
+
+function serviceKey() {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}");
+    const k = keys.default || Object.values(keys)[0];
+    if (k) return String(k);
+  } catch { /* fall back below */ }
+  return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+}
+
+Deno.serve(async (req) => {
+  try {
+    const key = Deno.env.get("DIGEST_KEY") || "";
+    if (!key || req.headers.get("x-digest-key") !== key) return json({ error: "Not allowed" }, 401);
+    const body = await req.json().catch(() => ({}));
+    const sb = createClient(Deno.env.get("SUPABASE_URL")!, serviceKey(), { auth: { persistSession: false } });
+
+    // Yesterday in Arizona (no daylight saving: always UTC-7)
+    const az = new Date(Date.now() - 7 * 3600000);
+    az.setUTCDate(az.getUTCDate() - 1);
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date || "")) ? String(body.date) : az.toISOString().slice(0, 10);
+    const start = new Date(`${day}T00:00:00-07:00`);
+    const end = new Date(start.getTime() + 86400000);
+
+    const { data: settings } = await sb.from("receipt_settings").select("*").eq("id", 1).maybeSingle();
+    if (!settings) return json({ ok: false, error: "Receipts isn't set up" }, 500);
+    if (!settings.digest_on && !body.force) return json({ ok: true, sent: false, reason: "Morning summary is off" });
+    if (settings.digest_last === day && !body.force) return json({ ok: true, sent: false, reason: "Already sent for " + day });
+    const to = ((settings.notify_to as string[]) || []).filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
+    if (!to.length) return json({ ok: true, sent: false, reason: "No one to email" });
+
+    const sel = "*, client:clients(name,qb_name), person:profiles!receipts_user_id_fkey(full_name,email)";
+    const { data: rows, error } = await sb.from("receipts").select(sel).gte("created_at", start.toISOString()).lt("created_at", end.toISOString()).order("created_at");
+    if (error) throw error;
+    if (!rows || !rows.length) {
+      await sb.from("receipt_settings").update({ digest_last: day }).eq("id", 1);
+      return json({ ok: true, sent: false, reason: "Nothing came in on " + day });
+    }
+
+    // Possible duplicates: same photo, or same vendor and amount within 3 days, among the last 90 days
+    const since = new Date(start.getTime() - 90 * 86400000).toISOString().slice(0, 10);
+    const { data: recent } = await sb.from("receipts").select("id, vendor, amount, purchase_date, photo_hash, status, created_at, person:profiles!receipts_user_id_fkey(full_name)").gte("purchase_date", since).neq("status", "duplicate");
+    // deno-lint-ignore no-explicit-any
+    const dupesOf = (r: any) => (recent || []).filter((o: any) => o.id !== r.id && !(r.cleared_matches || []).includes(o.id) && (
+      (r.photo_hash && o.photo_hash === r.photo_hash) ||
+      (Math.round(Number(o.amount) * 100) === Math.round(Number(r.amount) * 100) && sameVendor(o.vendor, r.vendor) &&
+        Math.abs(Date.parse(o.purchase_date) - Date.parse(r.purchase_date)) <= 3 * 86400000)));
+
+    let appUrl = Deno.env.get("TIME_TRACKER_URL") || "https://harmony-horticulture.github.io/time-tracker/";
+    if (!appUrl.endsWith("/")) appUrl += "/";
+
+    // Attach the photos and PDFs, up to about 20 MB in all (Gmail's limit is 25 MB)
+    const attachments: { filename: string; content: Uint8Array; contentType?: string }[] = [];
+    let attachedBytes = 0;
+    const notAttached = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r.photo_path) continue;
+      const { data: file } = await sb.storage.from("receipts").download(r.photo_path);
+      if (!file || attachedBytes + file.size > 20 * 1024 * 1024) { notAttached.add(r.id); continue; }
+      attachedBytes += file.size;
+      const ext = (r.photo_path.match(/\.([a-z0-9]+)$/i) || [])[1] || "jpg";
+      attachments.push({
+        filename: `${String(i + 1).padStart(2, "0")} ${r.vendor} ${r.purchase_date} ${Math.abs(Number(r.amount)).toFixed(2)}.${ext}`.replace(/[\\/:*?"<>|]/g, "-"),
+        content: new Uint8Array(await file.arrayBuffer()), contentType: r.photo_type || file.type || undefined,
+      });
+    }
+
+    const total = rows.reduce((s: number, r: { amount: number }) => s + Number(r.amount), 0);
+    const reimb = rows.filter((r: { reimbursable: boolean }) => r.reimbursable);
+    // deno-lint-ignore no-explicit-any
+    const block = (r: any, i: number) => {
+      const who = r.person?.full_name || r.person?.email || "Someone";
+      const customer = r.cost_type === "overhead" ? "Field/Office Supplies (no client)" : `${r.client?.qb_name || r.client?.name || ""}${r.property && r.property !== r.client?.name ? " · " + r.property : ""} (${TYPE[r.cost_type]})`;
+      const lines: [string, string][] = [
+        ["Vendor", r.vendor],
+        ["Date", usDate(r.purchase_date)],
+        ["Amount", money(Number(r.amount))],
+        ["Paid with", paidText(r) + (r.paid_with === "account" && r.due_date ? `, due ${usDate(r.due_date)}` : "")],
+        ["Customer", customer],
+        ...(r.ref_number ? [[r.kind === "bill" ? "Invoice #" : "Receipt #", r.ref_number] as [string, string]] : []),
+        ...(r.reimbursable ? [["Reimburse", who] as [string, string]] : []),
+        ["Memo", `${r.notes || ""} (sent in by ${who})`],
+      ];
+      const dups = dupesOf(r);
+      const file = !r.photo_path ? "No photo or file was added." : notAttached.has(r.id) ? "Too large to attach. Open it in the app." : `Attached: file ${String(i + 1).padStart(2, "0")}.`;
+      return `
+  <tr><td style="padding:18px 28px 6px;border-top:1px solid #E2E2E2;">
+    <p style="margin:0 0 4px;color:#F065A5;font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;">${String(i + 1).padStart(2, "0")} · ${r.kind === "bill" ? "Invoice" : "Receipt"}${r.reimbursable ? " · Reimbursable" : ""} · sent in by ${esc(who)}, ${esc(azTime(r.created_at))}</p>
+    <h2 style="margin:0 0 10px;color:#5F351B;font-size:18px;font-weight:400;">${esc(r.vendor)} · ${esc(money(Number(r.amount)))}</h2>
+    ${dups.length ? `<div style="margin:0 0 10px;padding:8px 12px;border-left:4px solid #F065A5;background:#FDE7F1;font-size:13px;"><strong>Possible duplicate</strong> of ${dups.slice(0, 3).map((o: any) => `${esc(o.vendor)} ${esc(money(Number(o.amount)))} on ${esc(usDate(o.purchase_date))} (${esc(o.person?.full_name || "")})`).join("; ")}</div>` : ""}
+    <div style="font-family:Consolas,Menlo,monospace;font-size:13px;line-height:1.6;background:#F7F7F5;border:1px solid #E2E2E2;border-radius:6px;padding:10px 12px;white-space:pre-wrap;">${lines.map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>")}</div>
+    <p style="margin:8px 0 0;font-size:12px;color:#595959;">${esc(file)}</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:12px 0 8px;"><tr>
+      ${r.status === "entered" ? `<td style="font-size:13px;color:#006B31;font-weight:700;padding-right:12px;">Already marked complete</td>` : `<td style="background:#009344;border-radius:6px;"><a href="${esc(appUrl)}#receipt=${r.id}&complete=1" style="display:inline-block;padding:9px 16px;color:#FFFFFF;font-weight:700;font-size:13px;text-decoration:none;">Mark complete</a></td><td style="width:10px"></td>`}
+      <td style="border:1px solid #C9C9C9;border-radius:6px;"><a href="${esc(appUrl)}#receipt=${r.id}" style="display:inline-block;padding:8px 14px;color:#1A1A1A;font-weight:600;font-size:13px;text-decoration:none;">Open in the app</a></td>
+    </tr></table>
+  </td></tr>`;
+    };
+
+    const subject = `Receipts for ${longDate(day)}: ${rows.length} ${rows.length === 1 ? "item" : "items"}, ${money(total)}`;
+    const html = `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F2F2F2;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F2F2F2;padding:24px 12px;font-family:Montserrat,Arial,Helvetica,sans-serif;color:#1A1A1A;">
+<tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;background:#FFFFFF;border-radius:10px;overflow:hidden;">
+  <tr><td style="padding:24px 28px 18px;border-bottom:3px solid #8AC641;"><img src="${esc(appUrl)}assets/logo.png" width="150" alt="Harmony Horticulture" style="display:block;width:150px;height:auto;border:0;"></td></tr>
+  <tr><td style="padding:26px 28px 14px;">
+    <p style="margin:0 0 6px;color:#F065A5;font-size:12px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;">Morning summary</p>
+    <h1 style="margin:0 0 12px;color:#5F351B;font-size:22px;font-weight:300;letter-spacing:1px;text-transform:uppercase;">Receipts sent in ${esc(longDate(day))}</h1>
+    <p style="margin:0;font-size:14px;line-height:1.55;">${rows.length} ${rows.length === 1 ? "receipt or invoice" : "receipts and invoices"}, ${esc(money(total))} in all${reimb.length ? `, ${reimb.length} reimbursable` : ""}. Each photo or PDF is attached and numbered to match the list. Copy the gray box into QuickBooks, then tap <strong>Mark complete</strong>.</p>
+  </td></tr>
+  ${rows.map(block).join("")}
+  <tr><td style="padding:16px 28px 22px;"><div style="border-top:2px solid #8AC641;padding-top:10px;font-size:11px;color:#595959;">Harmony Horticulture · Time Tracker · Nothing has gone to QuickBooks. <a href="${esc(appUrl)}#receipts" style="color:#009344;">Open the review queue</a></div></td></tr>
+</table></td></tr></table></body></html>`;
+    // deno-lint-ignore no-explicit-any
+    const text = `Receipts sent in ${longDate(day)}: ${rows.length}, ${money(total)}\n\n` + rows.map((r: any, i: number) => `${String(i + 1).padStart(2, "0")}. ${r.vendor} ${money(Number(r.amount))} on ${usDate(r.purchase_date)}, ${paidText(r)}, ${r.cost_type === "overhead" ? "Field/Office Supplies" : r.client?.name}. ${r.notes || ""}\nMark complete: ${appUrl}#receipt=${r.id}&complete=1`).join("\n\n");
+
+    const pass = (Deno.env.get("GMAIL_APP_PASSWORD") || "").replace(/\s+/g, "");
+    if (!pass) return json({ error: "GMAIL_APP_PASSWORD isn't set" }, 500);
+    const mailbox = Deno.env.get("GMAIL_USER") || "accounting@harmonyhorticulture.com";
+    const mailer = nodemailer.createTransport({ host: "smtp.gmail.com", port: 465, secure: true, auth: { user: mailbox, pass } });
+    await mailer.sendMail({ from: { name: "Harmony Horticulture Receipts", address: mailbox }, to, subject, html, text, attachments });
+    await sb.from("receipt_settings").update({ digest_last: day }).eq("id", 1);
+    return json({ ok: true, sent: true, day, count: rows.length, attached: attachments.length });
+  } catch (e) {
+    console.error(e);
+    return json({ error: "Something went wrong sending the morning summary." }, 500);
+  }
+});

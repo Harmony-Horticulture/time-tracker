@@ -1,7 +1,8 @@
 // =====================================================================
-// receipt-notify: emails each new receipt or vendor bill to the people
-// listed on the Receipts page (Settings), with the photo or PDF attached.
-// Runs on Supabase as an Edge Function. The app calls it right after a
+// receipt-notify: when "An email for every receipt" is turned on in
+// Receipts > Settings, emails each new receipt or invoice to the people
+// listed there, with the photo or PDF attached. (Most days the morning
+// summary, receipt-digest, is enough.) The app calls it right after a
 // receipt is saved.
 //
 // Secret to set in Supabase (Edge Functions > Secrets), the same one the
@@ -32,8 +33,8 @@ const niceDate = (s: string | null) => {
   const [y, m, d] = s.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 };
-const TYPE: Record<string, string> = { billable: "Billable", estimated: "Estimated job", overhead: "Overhead" };
-const PAID: Record<string, string> = { card: "Company card", personal: "Paid personally (to reimburse)", account: "Bill to pay" };
+const TYPE: Record<string, string> = { billable: "Billable", estimated: "Estimated job", overhead: "Field/Office Supplies" };
+const PAID: Record<string, string> = { card: "Company card", personal: "Paid personally", account: "Invoice to pay" };
 
 // Newer Supabase projects provide the secret key as SUPABASE_SECRET_KEYS ({"default": "sb_secret_..."});
 // older ones as SUPABASE_SERVICE_ROLE_KEY.
@@ -68,7 +69,8 @@ Deno.serve(async (req) => {
 
     // The settings and the file are read with the service key (only inside Supabase)
     const admin = createClient(Deno.env.get("SUPABASE_URL")!, serviceKey(), { auth: { persistSession: false } });
-    const { data: settings } = await admin.from("receipt_settings").select("notify_to").eq("id", 1).maybeSingle();
+    const { data: settings } = await admin.from("receipt_settings").select("notify_to, notify_each").eq("id", 1).maybeSingle();
+    if (!settings?.notify_each) return json({ ok: true, sent: false, reason: "Only the morning summary is on" });
     const sender = String(r.person?.email || user.email || "").toLowerCase();
     const to = ((settings?.notify_to as string[]) || [])
       .map((e) => String(e).trim().toLowerCase())
@@ -83,26 +85,27 @@ Deno.serve(async (req) => {
     let appUrl = Deno.env.get("TIME_TRACKER_URL") || String(body.app_url || "");
     if (!/^https?:\/\//.test(appUrl)) appUrl = "https://harmony-horticulture.github.io/time-tracker/";
     if (!appUrl.endsWith("/")) appUrl += "/";
-    const link = `${appUrl}#receipts`;
+    const link = `${appUrl}#receipt=${r.id}`;
+    const completeLink = `${appUrl}#receipt=${r.id}&complete=1`;
 
     const who = r.person?.full_name || r.person?.email || "Someone";
     const isBill = r.kind === "bill";
-    const label = isBill ? "Vendor bill" : Number(r.amount) < 0 ? "Return or credit" : "Receipt";
-    const client = r.cost_type === "overhead" ? "Overhead (no client)" : r.client?.name || "";
+    const label = isBill ? "Invoice" : Number(r.amount) < 0 ? "Return or credit" : "Receipt";
+    const client = r.cost_type === "overhead" ? "Field/Office Supplies" : r.client?.name || "";
     const warnings = (Array.isArray(body.warnings) ? body.warnings : []).slice(0, 5).map((w: unknown) => String(w).slice(0, 200));
     const subject = `${label}: ${r.vendor} ${money(Number(r.amount))} · ${client} · ${TYPE[r.cost_type] || ""} · from ${who}`;
 
     const rows: [string, string][] = [
       ["Vendor", r.vendor],
       ["Amount", money(Number(r.amount))],
-      [isBill ? "Bill date" : "Date", niceDate(r.purchase_date)],
+      ["Date", niceDate(r.purchase_date)],
       ...(isBill && r.due_date ? [["Due", niceDate(r.due_date)] as [string, string]] : []),
-      ["Client", client + (r.property ? ` · ${r.property}` : "")],
-      ["Type", TYPE[r.cost_type] || r.cost_type],
-      ["Paid with", PAID[r.paid_with] + (r.paid_with === "card" && r.card_last4 ? ` ending ${r.card_last4}` : "")],
+      ["For", r.cost_type === "overhead" ? client : `${client}${r.property ? ` · ${r.property}` : ""} (${TYPE[r.cost_type]})`],
+      ["Paid with", r.paid_with === "card" ? `${r.card_name || "Company card"}${r.card_last4 ? " " + r.card_last4 : ""}` : PAID[r.paid_with]],
+      ...(r.reimbursable ? [["Reimbursable", `Yes, pay back ${r.person?.full_name || "them"}`] as [string, string]] : []),
       ...(r.ref_number ? [[isBill ? "Invoice #" : "Receipt #", r.ref_number] as [string, string]] : []),
-      ...(r.notes ? [["What it was for", r.notes] as [string, string]] : []),
-      ["Sent in by", who],
+      ["Reason", r.notes || ""],
+      ["Sent in by", `${who}, ${new Date(r.created_at).toLocaleString("en-US", { timeZone: "America/Phoenix", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`],
     ];
 
     // Attach the photo or PDF (up to 10 MB)
@@ -130,13 +133,13 @@ Deno.serve(async (req) => {
     </table>
     <p style="margin:16px 0 0;font-size:13px;color:#595959;">${attachments.length ? "The receipt is attached." : esc(attachNote)}</p>
     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:22px 0;"><tr><td style="background:#009344;border-radius:8px;">
-      <a href="${esc(link)}" style="display:inline-block;padding:13px 24px;color:#FFFFFF;font-weight:700;font-size:15px;text-decoration:none;">Open the review queue</a>
-    </td></tr></table>
+      <a href="${esc(completeLink)}" style="display:inline-block;padding:13px 24px;color:#FFFFFF;font-weight:700;font-size:15px;text-decoration:none;">Mark complete</a>
+    </td><td style="width:10px"></td><td style="border:1px solid #C9C9C9;border-radius:8px;"><a href="${esc(link)}" style="display:inline-block;padding:12px 18px;color:#1A1A1A;font-weight:600;font-size:15px;text-decoration:none;">Open in the app</a></td></tr></table>
     <p style="margin:0 0 22px;font-size:13px;color:#595959;line-height:1.5;">Nothing has gone to QuickBooks. Reply to this email to reach ${esc(who)}.</p>
   </td></tr>
   <tr><td style="padding:0 28px 22px;"><div style="border-top:2px solid #8AC641;padding-top:10px;font-size:11px;color:#595959;">Harmony Horticulture · Time Tracker</div></td></tr>
 </table></td></tr></table></body></html>`;
-    const text = `New ${label.toLowerCase()} from ${who}\n\n${warnings.length ? "POSSIBLE DUPLICATE: " + warnings.join("; ") + "\n\n" : ""}${rows.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\n${attachments.length ? "The receipt is attached." : attachNote}\n\nReview queue: ${link}\n\nNothing has gone to QuickBooks.`;
+    const text = `New ${label.toLowerCase()} from ${who}\n\n${warnings.length ? "POSSIBLE DUPLICATE: " + warnings.join("; ") + "\n\n" : ""}${rows.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\n${attachments.length ? "The receipt is attached." : attachNote}\n\nMark complete: ${completeLink}\n\nNothing has gone to QuickBooks.`;
 
     try {
       const mailer = nodemailer.createTransport({ host: "smtp.gmail.com", port: 465, secure: true, auth: { user: mailbox, pass } });
