@@ -407,6 +407,16 @@
         const data = await check(await sb.storage.from("receipts").createSignedUrl(path, 600));
         return data.signedUrl;
       },
+      // Many at once, for thumbnails: { path: url }
+      async receiptFileUrls(paths) {
+        const out = {};
+        const list = Array.from(new Set(paths.filter(Boolean)));
+        for (let i = 0; i < list.length; i += 100) {
+          const data = await check(await sb.storage.from("receipts").createSignedUrls(list.slice(i, i + 100), 600));
+          data.forEach((d) => { if (d.signedUrl) out[d.path] = d.signedUrl; });
+        }
+        return out;
+      },
       async saveReceipt(r, admin) {
         validateReceipt(r);
         const row = receiptRow(r, admin);
@@ -911,6 +921,11 @@
       },
       async receiptFileUrl(path) {
         return (path && db.receiptFiles[path]) || null;
+      },
+      async receiptFileUrls(paths) {
+        const out = {};
+        paths.forEach((p) => { if (p && db.receiptFiles[p]) out[p] = db.receiptFiles[p]; });
+        return out;
       },
       async saveReceipt(r, admin) {
         validateReceipt(r);

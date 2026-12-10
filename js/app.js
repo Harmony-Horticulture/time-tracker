@@ -2501,6 +2501,7 @@
     </div>`;
   }
 
+  const isPdf = (r) => r.photo_type === "application/pdf" || /\.pdf$/i.test(r.photo_path || "");
   async function openReceiptFile(r) {
     try {
       const url = await S.receiptFileUrl(r.photo_path);
@@ -2645,6 +2646,7 @@
           <button type="button" class="secondary" id="rqBilled">Mark billed to client</button>
           <button type="button" class="secondary" id="rqReimb">Mark reimbursed</button>
           <span style="flex:1"></span>
+          <button type="button" class="secondary" id="rqQb">QuickBooks sheet with photos</button>
           <button type="button" class="secondary" id="rqPhotos">Download photos</button>
           <button type="button" class="secondary" id="rqDownload">Download this list</button>
         </div>
@@ -2690,11 +2692,12 @@
 
     $("#rqTable").innerHTML = rows.length ? `
       <table>
-        <thead><tr><th><input type="checkbox" id="rqAll" aria-label="Select all"></th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>Client</th><th>Type</th><th>Paid with</th><th>Sent in by</th><th>Check</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="rqAll" aria-label="Select all"></th><th>Photo</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>Client</th><th>Type</th><th>Paid with</th><th>Sent in by</th><th>Check</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows.map((r) => {
           const fl = flagsOf(r), ov = overlaps[r.id];
           return `<tr>
           <td><input type="checkbox" class="rqSel" value="${esc(r.id)}" aria-label="Select receipt"></td>
+          <td>${r.photo_path ? `<button type="button" class="rc-thumb" data-thumb="${esc(r.id)}" title="Click to see it larger" aria-label="See the photo larger">${isPdf(r) ? "PDF" : ""}</button>` : '<span class="small muted">None</span>'}</td>
           <td style="white-space:nowrap">${esc(shortDate(r.purchase_date))}</td>
           <td>${esc(r.vendor)}${r.kind === "bill" ? ' <span class="badge new">Invoice</span>' : ""}${r.ref_number ? `<div class="small muted">#${esc(r.ref_number)}</div>` : ""}<div class="small muted">${esc(r.notes || "")}</div>${r.invoice_note ? `<div class="small"><strong>For invoicing:</strong> ${esc(r.invoice_note)}</div>` : ""}</td>
           <td class="num" style="white-space:nowrap">${esc(signedMoney(r.amount))}</td>
@@ -2709,6 +2712,12 @@
       </table>` : `<p class="muted">${q.status === "to_review" && !q.type && !q.userId && !q.clientId && !q.dupsOnly ? "Nothing to review. You're all caught up." : "No receipts match these filters."}</p>`;
 
     const selected = () => $$(".rqSel:checked").map((c) => c.value);
+    // Thumbnails: click one to see it larger
+    $$("[data-thumb]", $("#rqTable")).forEach((b) => (b.onclick = () => openReceiptFile(all.find((r) => r.id === b.dataset.thumb))));
+    const imgRows = rows.filter((r) => r.photo_path && !isPdf(r));
+    if (imgRows.length) S.receiptFileUrls(imgRows.map((r) => r.photo_path)).then((urls) => {
+      imgRows.forEach((r) => { const b = $(`[data-thumb="${r.id}"]`); if (b && urls[r.photo_path]) b.innerHTML = `<img src="${esc(urls[r.photo_path])}" alt="" loading="lazy">`; });
+    }).catch(() => {});
     const allBox = $("#rqAll");
     if (allBox) allBox.onchange = () => $$(".rqSel").forEach((c) => (c.checked = allBox.checked));
     $$("[data-open]", $("#rqTable")).forEach((b) => (b.onclick = () => receiptDetail(all.find((r) => r.id === b.dataset.open))));
@@ -2738,6 +2747,15 @@
       if (!pick.length) return toast("Tick reimbursable receipts that haven't been paid back yet.");
       if (!(await confirmBox("Mark reimbursed?", `${pick.length} ${pick.length === 1 ? "receipt" : "receipts"} (${money(sum(pick))}) will be marked as paid back today, so ${pick.length === 1 ? "it drops" : "they drop"} off the reimbursable report.`, "Mark reimbursed"))) return;
       try { await S.updateReceipts(pick.map((r) => r.id), { reimbursed_at: today() }); state.rc.all = null; toast("Marked reimbursed."); reload(); } catch (e) { fail(e); }
+    };
+    $("#rqQb").onclick = async () => {
+      const ids = selected();
+      const pick = ids.length ? all.filter((r) => ids.includes(r.id)) : rows;
+      if (!pick.length) return toast("No receipts to put in the sheet.");
+      const btn = $("#rqQb"); btn.disabled = true; btn.textContent = "Building…";
+      try { await downloadQbSheet(pick, ids.length ? `${pick.length} ticked` : receiptFilterText()); }
+      catch (e) { fail(e); }
+      finally { btn.disabled = false; btn.textContent = "QuickBooks sheet with photos"; }
     };
     $("#rqDownload").onclick = () => Exports.exportReceipts(rows, { title: "Receipts", subtitle: receiptFilterText(), filename: `Harmony Horticulture Receipts ${today()}.xlsx`, flags: dups.byId, overlaps }).catch(fail);
   }
@@ -2790,6 +2808,88 @@
   async function copyText(text, msg) {
     try { await navigator.clipboard.writeText(text); toast(msg || "Copied."); }
     catch (e) { modal(`<h2>Copy this</h2><textarea style="min-height:180px" readonly>${esc(text)}</textarea><div class="btn-row" style="justify-content:flex-end;margin-top:10px"><button data-close>Close</button></div>`, (m, close) => { $("textarea", m).select(); $("[data-close]", m).onclick = close; }); }
+  }
+  // A web page to work from in QuickBooks: each receipt's photo (drag it into QuickBooks, or save it)
+  // beside the details, each with a Copy button. One file that opens in any browser, no sign-in needed.
+  const toDataUrl = (blob) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(blob); });
+  const attachName = (r, ext) => `${r.purchase_date} ${r.vendor} ${Math.abs(r.split_group ? r.split_total : r.amount).toFixed(2)}.${ext}`.replace(/[\\/:*?"<>|]/g, "-");
+  async function downloadQbSheet(list, subtitle) {
+    const seen = new Set();
+    const items = list.slice().sort((a, b) => (a.purchase_date + (a.created_at || "")).localeCompare(b.purchase_date + (b.created_at || "")))
+      .filter((r) => { if (!r.split_group) return true; if (seen.has(r.split_group)) return false; seen.add(r.split_group); return true; });
+    if (items.length > 80 && !(await confirmBox("Big file?", `${items.length} receipts with photos makes a large file. Narrow the filters or tick fewer to keep it quick. Build it anyway?`, "Build it"))) return;
+    let logo = "";
+    try { logo = await toDataUrl(await (await fetch("assets/logo.png")).blob()); } catch (e) { /* no logo */ }
+    const cards = [];
+    for (const r of items) {
+      let file = null;
+      if (r.photo_path) {
+        try {
+          const url = await S.receiptFileUrl(r.photo_path);
+          const blob = await (await fetch(url)).blob();
+          const ext = (/\.([a-z0-9]+)$/i.exec(r.photo_path) || [])[1] || (r.photo_type === "application/pdf" ? "pdf" : "jpg");
+          file = { data: await toDataUrl(blob), pdf: (r.photo_type || blob.type) === "application/pdf" || ext === "pdf", name: attachName(r, ext), type: r.photo_type || blob.type || "image/jpeg" };
+        } catch (e) { file = { missing: true }; }
+      }
+      const lines = qbText(r.split_group ? { ...r, amount: r.split_total } : r).split("\n");
+      const fields = [];
+      lines.forEach((ln) => {
+        const m = /^([^:]+): (.*)$/.exec(ln);
+        if (m && !/^\s/.test(ln)) fields.push([m[1], m[2]]);
+        else if (fields.length) fields[fields.length - 1][1] += "\n" + ln.trim();
+      });
+      const status = (RC_STATUS[r.status] || [r.status])[0];
+      cards.push(`<section class="rc">
+        <div class="pic">${!r.photo_path ? `<div class="none">No photo or file was sent in</div>`
+          : file.missing ? `<div class="none">The photo couldn't be loaded</div>`
+          : file.pdf ? `<object data="${file.data}" type="application/pdf"></object><a class="btn" download="${esc(file.name)}" href="${file.data}">Save PDF</a>`
+          : `<img src="${file.data}" alt="${esc(r.vendor)}" draggable="true" data-name="${esc(file.name)}" data-type="${esc(file.type)}"><a class="btn" download="${esc(file.name)}" href="${file.data}">Save photo</a><p class="tip">Click the photo to see it larger. Drag it into QuickBooks, or save it and attach it.</p>`}</div>
+        <div class="info"><p class="eyebrow">${esc(kindLabel(r))} · ${esc(status)} · sent in by ${esc(r.person_name || "")}</p>
+          <h2>${esc(r.vendor)} · ${esc(signedMoney(r.split_group ? r.split_total : r.amount))}</h2>
+          <table>${fields.map(([k, v]) => `<tr><th>${esc(k)}</th><td><span class="v">${esc(v)}</span></td><td><button type="button" class="copy" data-v="${esc(v)}">Copy</button></td></tr>`).join("")}</table>
+          <button type="button" class="copy all" data-v="${esc(lines.join("\n"))}">Copy all</button>
+          <a class="open" href="${esc(location.origin + location.pathname)}#receipt=${esc(r.id)}">Open in the app to mark complete</a></div>
+      </section>`);
+    }
+    const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Receipts for QuickBooks ${esc(today())}</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;600;700&display=swap">
+<style>
+body{font-family:Montserrat,Arial,sans-serif;color:#333;background:#f4f4f2;margin:0;padding:24px}
+header{display:flex;gap:18px;align-items:center;margin-bottom:18px}header img{height:64px}
+h1,h2{font-weight:300;text-transform:uppercase;letter-spacing:.04em;color:#5F351B;margin:0}h1{font-size:1.6rem}h2{font-size:1.1rem;margin:2px 0 10px}
+.eyebrow{color:#F065A5;text-transform:uppercase;font-weight:700;font-size:.7rem;letter-spacing:.08em;margin:0}
+.rc{display:grid;grid-template-columns:minmax(260px,42%) 1fr;gap:20px;background:#fff;border-radius:12px;padding:16px;margin-bottom:16px;border-top:4px solid #009344;break-inside:avoid}
+.pic img{max-width:100%;max-height:560px;display:block;border:1px solid #ddd;border-radius:8px;cursor:grab}.pic object{width:100%;height:520px;border:1px solid #ddd;border-radius:8px}
+.none{padding:40px 10px;text-align:center;color:#888;border:1px dashed #ccc;border-radius:8px}
+.tip{font-size:.75rem;color:#777;margin:6px 0 0}
+table{border-collapse:collapse;width:100%;font-size:.9rem}th{text-align:left;color:#5F351B;font-weight:600;padding:6px 8px 6px 0;vertical-align:top;white-space:nowrap}
+td{padding:6px 4px;vertical-align:top;border-bottom:1px solid #eee}.v{white-space:pre-wrap}
+button,.btn{font-family:inherit;font-size:.8rem;font-weight:600;border:1px solid #009344;background:#fff;color:#009344;border-radius:6px;padding:4px 10px;cursor:pointer;text-decoration:none;display:inline-block}
+.btn{margin-top:8px;background:#009344;color:#fff}button.done{background:#8AC641;border-color:#8AC641;color:#fff}.all{margin-top:10px}
+.open{display:block;margin-top:12px;font-size:.8rem;color:#5F351B}
+#lb{position:fixed;inset:0;background:rgba(0,0,0,.85);display:none;align-items:center;justify-content:center;z-index:9;cursor:zoom-out}#lb.on{display:flex}#lb img{max-width:96vw;max-height:94vh;border-radius:6px;background:#fff}
+.pic img{cursor:zoom-in}
+@media (max-width:700px){.rc{grid-template-columns:1fr}}
+@media print{body{background:#fff}.copy,.btn,.tip,.open{display:none}}
+</style></head><body>
+<header>${logo ? `<img src="${logo}" alt="Harmony Horticulture">` : ""}<div><p class="eyebrow">${esc(subtitle || "")} · ${items.length} ${items.length === 1 ? "receipt" : "receipts"}</p><h1>Receipts for QuickBooks</h1></div></header>
+${cards.join("\n")}
+<script>
+document.addEventListener("click",function(e){var b=e.target.closest(".copy");if(!b)return;var t=b.getAttribute("data-v");
+function ok(){var o=b.textContent;b.textContent="Copied";b.classList.add("done");setTimeout(function(){b.textContent=o;b.classList.remove("done")},1200)}
+if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(ok,fb)}else fb();
+function fb(){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();try{document.execCommand("copy");ok()}catch(x){}a.remove()}});
+var lb=document.createElement("div");lb.id="lb";lb.innerHTML="<img alt=''>";document.body.appendChild(lb);
+function shut(){lb.className=""}lb.onclick=shut;document.addEventListener("keydown",function(e){if(e.key==="Escape")shut()});
+document.addEventListener("click",function(e){var i=e.target;if(i.tagName==="IMG"&&i.closest(".pic")){lb.querySelector("img").src=i.src;lb.className="on"}});
+document.addEventListener("dragstart",function(e){var i=e.target;if(i.tagName!=="IMG"||!i.dataset.name)return;try{e.dataTransfer.setData("DownloadURL",i.dataset.type+":"+i.dataset.name+":"+i.src)}catch(x){}});
+<\/script></body></html>`;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    a.download = `Receipts for QuickBooks ${today()}.html`;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
   }
   async function downloadReceiptFile(r) {
     try {
