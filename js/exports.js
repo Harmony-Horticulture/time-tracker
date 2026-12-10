@@ -510,6 +510,66 @@
     check: [...((opts.flags && opts.flags[r.id]) || []).map((m) => `Possible duplicate: ${m.reason}`), ...((opts.overlaps && opts.overlaps[r.id]) ? ["Materials also logged on a time entry"] : [])].join("; "),
   });
 
+  // Receipts to edit in Excel and upload again. The Receipt ID column ties each row back to the app.
+  const SHEET_TYPE = RC_TYPE;
+  async function exportReceiptSheet(list, { title, subtitle, filename }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const rows = list.slice().sort(byReceiptDate);
+    const columns = [
+      { header: "Receipt ID", key: "id", width: 12 },
+      { header: "Date", key: "date", width: 12, numFmt: DATE },
+      { header: "Vendor", key: "vendor", width: 26, wrap: true },
+      { header: "Receipt / Invoice #", key: "ref", width: 14 },
+      { header: "Amount", key: "amount", width: 12, numFmt: MONEY, align: "right" },
+      { header: "Client", key: "client", width: 28, wrap: true },
+      { header: "Billing", key: "billing", width: 16 },
+      { header: "Reimbursable", key: "reimb", width: 13 },
+      { header: "Reason for purchase", key: "notes", width: 36, wrap: true },
+      { header: "Note for invoicing", key: "invnote", width: 30, wrap: true },
+      { header: "Paid with", key: "paid", width: 18 },
+      { header: "Split receipt total", key: "split", width: 13, numFmt: MONEY, align: "right" },
+      { header: "Sent in by", key: "person", width: 18 },
+      { header: "QuickBooks", key: "status", width: 20 },
+      { header: "Billed", key: "billed", width: 12, numFmt: DATE },
+    ];
+    const ws = await brandedSheet(wb, used, {
+      name: "Receipts", title, subtitle: subtitle || "Edit the white columns, then upload this file in the app", columns,
+      rows: rows.map((r) => ({
+        id: r.id, date: fmtDate(r.purchase_date), vendor: r.vendor, ref: r.ref_number || "", amount: Number(r.amount),
+        client: r.cost_type === "overhead" ? "" : r.client_name || "", billing: SHEET_TYPE[r.cost_type] || r.cost_type,
+        reimb: r.reimbursable ? "Yes" : "No", notes: r.notes || "", invnote: r.invoice_note || "", paid: paidText(r),
+        split: r.split_group ? Number(r.split_total) : null, person: r.person_name,
+        status: (RC_STATUS[r.status] || r.status) + (r.qb_entered_at ? " " + fmtDate(r.qb_entered_at).toLocaleDateString() : ""),
+        billed: r.billed_at ? fmtDate(r.billed_at) : null,
+      })),
+      emptyText: "No receipts in these dates.",
+    });
+    // Gray headers on the columns the upload doesn't read
+    const readOnly = new Set(["id", "paid", "split", "person", "status", "billed"]);
+    columns.forEach((c, i) => {
+      if (!readOnly.has(c.key)) return;
+      const h = ws.getRow(6).getCell(i + 1);
+      h.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF8A8A8A" } };
+      for (let r = 7; r < 7 + rows.length; r++) ws.getRow(r).getCell(i + 1).font = { name: FONT, size: 9, color: { argb: GRAY } };
+    });
+    await brandedSheet(wb, used, {
+      name: "How to edit", title: "How to edit this sheet", subtitle: "Then upload it in the app: Receipts > Upload changes",
+      columns: [{ header: "", key: "n", width: 5 }, { header: "What to do", key: "t", width: 110, wrap: true }],
+      rows: [
+        "Change any of the columns with brown headers: Date, Vendor, Receipt / Invoice #, Amount, Client, Billing, Reimbursable, Reason for purchase and Note for invoicing.",
+        "Billing must be Billable, Estimated job or Field/Office Supplies. Leave Client blank for Field/Office Supplies. Reimbursable is Yes or No.",
+        "Type the client's name exactly as it is in the app.",
+        "Don't change or delete the Receipt ID column. Gray columns are for reference; changes there are ignored.",
+        "Adding or deleting rows here doesn't add or delete receipts. Send new receipts in through the app.",
+        "Split receipts: change each client's reason or note here, but change the amounts in the app so they still add up.",
+        "Receipts already handled by the office can only be changed by an admin.",
+        "In the app, open Receipts, tap Upload changes and choose this file. You'll see every change before anything is saved.",
+      ].map((t, i) => ({ n: i + 1, t })),
+    });
+    await download(wb, filename);
+  }
+
   // The review queue as it's filtered on screen
   async function exportReceipts(list, { title, subtitle, filename, flags, overlaps }) {
     const wb = new ExcelJS.Workbook();
@@ -700,5 +760,5 @@
     await download(wb, `${title || "Mileage"} ${range}.xlsx`);
   }
 
-  window.Exports = { exportMileage, exportEntries, exportYear, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
+  window.Exports = { exportMileage, exportEntries, exportYear, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportReceiptSheet, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
 })();

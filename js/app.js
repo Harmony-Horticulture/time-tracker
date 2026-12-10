@@ -2511,9 +2511,78 @@
     } catch (e) { fail(e); }
   }
 
+  // Upload an edited receipts sheet: show what would change, then save it
+  function receiptUploadModal(loadCurrent, after) {
+    modal(`
+      <h2>Upload changes</h2>
+      <p class="small muted">Choose a receipts sheet you downloaded from the app and edited. Nothing is saved until you check the changes and tap Save.</p>
+      <div class="field"><label for="ruFile">File (.xlsx)</label><input id="ruFile" type="file" accept=".xlsx"></div>
+      <div id="ruInfo" class="small"></div>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:12px"><button class="secondary" data-close>Cancel</button><button data-go disabled>Save changes</button></div>`,
+    (m, close) => {
+      let result = null;
+      $("[data-close]", m).onclick = close;
+      $("#ruFile", m).onchange = async (ev) => {
+        const file = ev.target.files[0];
+        const info = $("#ruInfo", m), go = $("[data-go]", m);
+        result = null; go.disabled = true; info.innerHTML = "";
+        if (!file) return;
+        info.textContent = "Reading…";
+        try {
+          const buf = await file.arrayBuffer();
+          let sheets;
+          try { sheets = await XlsxLite.read(buf); } catch (e) { throw new Error("That file couldn't be read. Save it as an Excel workbook (.xlsx) and try again."); }
+          const rows = ReceiptSheet.parse(sheets);
+          const current = await loadCurrent();
+          result = ReceiptSheet.diff(rows, current, state.lists.clients, { admin: isAdmin() });
+          const { changes, skipped, unchanged } = result;
+          info.innerHTML = `
+            <p><strong>${changes.length ? `${changes.length} ${changes.length === 1 ? "receipt" : "receipts"} will change` : "Nothing to change"}</strong>${unchanged ? ` · ${unchanged} unchanged` : ""}${skipped.length ? ` · ${skipped.length} can't be changed` : ""}</p>
+            ${changes.length ? `<div class="rc-up-list">${changes.map((c) => `<div class="rc-up"><strong>${esc(c.r.vendor)} ${esc(signedMoney(c.r.amount))}</strong> <span class="muted">${esc(shortDate(c.r.purchase_date))}${isAdmin() ? `, ${esc(c.r.person_name || "")}` : ""}</span>
+              <ul>${c.fields.map((f) => `<li>${esc(f.label)}: <span class="muted">${esc(String(f.from))}</span> → <strong>${esc(String(f.to))}</strong></li>`).join("")}</ul></div>`).join("")}</div>` : ""}
+            ${skipped.length ? `<p style="margin-top:10px"><strong>Can't be changed:</strong></p><ul>${skipped.map((x) => `<li>${esc(x.vendor)}${x.date ? ` (${esc(shortDate(x.date))})` : ""}: ${esc(x.why)}</li>`).join("")}</ul>` : ""}`;
+          go.disabled = !changes.length;
+          go.textContent = changes.length ? `Save ${changes.length} ${changes.length === 1 ? "change" : "changes"}` : "Save changes";
+        } catch (e) { result = null; info.innerHTML = `<span class="error-text">${esc(e.message || S.friendlyError(e))}</span>`; }
+      };
+      $("[data-go]", m).onclick = async () => {
+        if (!result || !result.changes.length) return;
+        const go = $("[data-go]", m);
+        go.disabled = true; go.textContent = "Saving…";
+        let saved = 0; const failed = [];
+        for (const c of result.changes) {
+          try { await S.saveReceipt(ReceiptSheet.toSave(c.r, c.patch), isAdmin()); saved++; }
+          catch (e) { failed.push(`${c.r.vendor}: ${S.friendlyError(e)}`); }
+        }
+        state.rc.all = null;
+        close();
+        if (failed.length) toast(`${saved} saved. ${failed.length} didn't save: ${failed.join("; ")}`, true);
+        else toast(`${saved} ${saved === 1 ? "receipt" : "receipts"} updated.`);
+        if (after) after();
+      };
+    });
+  }
+
   async function renderMyReceipts(body) {
-    body.innerHTML = `<div class="card"><h2>Sent in by me</h2><div id="rcMine" class="muted">Loading…</div></div>`;
+    const yr = state.rc.myYear || String(new Date().getFullYear());
+    body.innerHTML = `
+      <div class="card">
+        <h2>My receipts in a spreadsheet</h2>
+        <p class="small muted">Download your receipts for a year as an Excel sheet. If you fix something in the sheet, upload it here and the changes go into the app. You'll see every change before it's saved.</p>
+        <div class="btn-row"><select id="rcMyYear" style="width:auto" aria-label="Year">${yearOptions().replace(`value="${yr}"`, `value="${yr}" selected`)}</select>
+          <button type="button" id="rcMyDl">Download Excel</button>
+          <button type="button" class="secondary" id="rcMyUp">Upload changes</button></div>
+      </div>
+      <div class="card"><h2>Sent in by me</h2><div id="rcMine" class="muted">Loading…</div></div>`;
     let rows = [];
+    $("#rcMyYear").onchange = (e) => { state.rc.myYear = e.target.value; };
+    $("#rcMyDl").onclick = () => {
+      const y = $("#rcMyYear").value;
+      const mine = rows.filter((r) => r.purchase_date.slice(0, 4) === y);
+      if (!mine.length) return toast(`You have no receipts dated in ${y}.`);
+      Exports.exportReceiptSheet(mine, { title: `Receipts: ${state.me.full_name || ""}`, subtitle: `${y} · edit the white columns, then upload this file in the app`, filename: `Harmony Horticulture Receipts ${state.me.full_name || ""} ${y}.xlsx` }).catch(fail);
+    };
+    $("#rcMyUp").onclick = () => receiptUploadModal(async () => S.listReceipts({ userId: state.me.id }), () => renderMyReceipts(body));
     try { rows = await S.listReceipts({ userId: state.me.id }); } catch (e) { $("#rcMine").textContent = S.friendlyError(e); return; }
     const box = $("#rcMine");
     if (!box) return;
@@ -2895,7 +2964,18 @@
   function renderReceiptReports(body) {
     const lm = lastMonth();
     const rr = state.rc.reports || (state.rc.reports = { month: lm.from.slice(0, 7), from: "", to: today() });
+    const people = (state.profiles || []).map((p) => ({ id: p.id, name: p.full_name || p.email }));
     body.innerHTML = `
+      <div class="card">
+        <h2>All receipts (edit and upload)</h2>
+        <p class="small muted">Every receipt and invoice in the dates you pick, for everyone or one person, as an Excel sheet. Fix things in the sheet if that's easier, then tap <strong>Upload changes</strong> and choose the file. You'll see every change before it's saved.</p>
+        <div class="grid4">
+          <div class="field"><label for="raFrom">From</label><input type="date" id="raFrom" value="${esc(rr.raFrom || today().slice(0, 4) + "-01-01")}"></div>
+          <div class="field"><label for="raTo">To</label><input type="date" id="raTo" value="${esc(rr.raTo || today())}"></div>
+          <div class="field"><label for="raWho">Person</label><select id="raWho"><option value="">Everyone</option>${people.map((p) => `<option value="${esc(p.id)}" ${rr.raWho === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></div>
+        </div>
+        <div class="btn-row"><button type="button" id="raGo">Download</button><button type="button" class="secondary" id="raUp">Upload changes</button></div>
+      </div>
       <div class="card">
         <h2>Unbilled client costs</h2>
         <p class="small muted">Billable receipts and invoices not marked as billed yet, by client: one summary tab and one tab per client. Receipts set aside as duplicates are left out.</p>
@@ -2926,6 +3006,20 @@
         <div class="grid4"><div class="field"><label for="rmMonth">Month</label><input type="month" id="rmMonth" value="${esc(rr.month)}"></div></div>
         <button type="button" id="rmGo">Download</button>
       </div>`;
+    $("#raFrom").onchange = (e) => { rr.raFrom = e.target.value; };
+    $("#raTo").onchange = (e) => { rr.raTo = e.target.value; };
+    $("#raWho").onchange = (e) => { rr.raWho = e.target.value; };
+    $("#raGo").onclick = async () => {
+      try {
+        const { all } = await data();
+        const from = $("#raFrom").value, to = $("#raTo").value, who = $("#raWho").value;
+        const rows = all.filter((r) => (!from || r.purchase_date >= from) && (!to || r.purchase_date <= to) && (!who || r.user_id === who));
+        if (!rows.length) return toast("No receipts match.");
+        const person = who ? (people.find((p) => p.id === who) || {}).name : "";
+        await Exports.exportReceiptSheet(rows, { title: person ? `Receipts: ${person}` : "All receipts", subtitle: `${from ? niceDate(from) : "Start"} to ${to ? niceDate(to) : "today"} · edit the white columns, then upload this file in the app`, filename: `Harmony Horticulture Receipts ${person ? person + " " : ""}${from || "start"} to ${to || today()}.xlsx` });
+      } catch (e) { fail(e); }
+    };
+    $("#raUp").onclick = () => receiptUploadModal(async () => (await loadReceiptData()).all, () => { state.rc.all = null; });
     $("#rbFrom").onchange = (e) => { rr.rbFrom = e.target.value; };
     $("#rbTo").onchange = (e) => { rr.rbTo = e.target.value; };
     $("#rbWhich").onchange = (e) => { rr.rbWhich = e.target.value; };
