@@ -87,6 +87,7 @@
     const add = (a, b, m) => {
       const key = a.id < b.id ? a.id + "|" + b.id : b.id + "|" + a.id;
       if (seen.has(key) || cleared(a, b)) return;
+      if (a.split_group && a.split_group === b.split_group) return; // parts of one split receipt
       seen.add(key);
       // The older one first, so "the newer one is the copy"
       const [first, second] = String(a.created_at || "") <= String(b.created_at || "") ? [a, b] : [b, a];

@@ -113,10 +113,11 @@
       person_name: r.person ? r.person.full_name || r.person.email : "",
       person_email: r.person ? r.person.email : "",
       cleared_matches: r.cleared_matches || [],
+      split_total: r.split_total == null ? null : Number(r.split_total),
     };
   }
   // Only the columns people fill in; who sent it and its status are set by the database rules
-  const RECEIPT_FIELDS = ["kind", "vendor", "amount", "purchase_date", "due_date", "paid_with", "card_name", "card_last4", "reimbursable", "ref_number", "cost_type", "client_id", "property", "notes", "photo_path", "photo_name", "photo_type", "photo_hash"];
+  const RECEIPT_FIELDS = ["kind", "vendor", "amount", "purchase_date", "due_date", "paid_with", "card_name", "card_last4", "reimbursable", "ref_number", "cost_type", "client_id", "property", "notes", "photo_path", "photo_name", "photo_type", "photo_hash", "split_group", "split_total", "invoice_note"];
   const ADMIN_RECEIPT_FIELDS = ["status", "qb_entered_at", "billed_at", "reimbursed_at", "duplicate_of", "cleared_matches", "admin_note", "user_id"];
   function receiptRow(r, admin) {
     const row = {};
@@ -127,6 +128,7 @@
     if (row.cost_type === "overhead") { row.client_id = null; }
     if (row.paid_with && row.paid_with !== "card") { row.card_last4 = null; row.card_name = null; }
     if (row.reimbursable !== undefined) row.reimbursable = !!row.reimbursable;
+    if (row.split_total != null) row.split_total = Number(row.split_total);
     return row;
   }
   function validateReceipt(r) {
@@ -419,10 +421,19 @@
       async updateReceipts(ids, patch) {
         await check(await sb.from("receipts").update(receiptRow(patch, true)).in("id", ids));
       },
-      async deleteReceipt(r) {
-        const data = await check(await sb.from("receipts").delete().eq("id", r.id).select("id"));
+      // A split receipt is deleted as a whole unless onlyThis is set (used when a part is taken out while editing)
+      async deleteReceipt(r, onlyThis) {
+        let q = sb.from("receipts").delete();
+        q = r.split_group && !onlyThis ? q.eq("split_group", r.split_group) : q.eq("id", r.id);
+        const data = await check(await q.select("id"));
         if (!data.length) throw new Error("Already entered in QuickBooks, contact an admin");
-        if (r.photo_path) await sb.storage.from("receipts").remove([r.photo_path]);
+        if (r.photo_path) {
+          const left = await check(await sb.from("receipts").select("id").eq("photo_path", r.photo_path).limit(1));
+          if (!left.length) await sb.storage.from("receipts").remove([r.photo_path]);
+        }
+      },
+      async listSplit(group) {
+        return (await check(await sb.from("receipts").select(RECEIPT_SELECT).eq("split_group", group).order("created_at"))).map(normalizeReceipt);
       },
       async receiptHistory(id) {
         return check(await sb.from("receipt_history").select("*").eq("receipt_id", id).order("changed_at"));
@@ -624,6 +635,12 @@
       if (!x.reimbursed_at) x.reimbursed_by = null;
       if (x.status !== "duplicate") x.duplicate_of = null;
       if (x.cost_type === "overhead") x.client_id = null;
+      // Same as supabase/11_receipt_splits.sql: the parts of a split receipt share their QuickBooks status
+      if (x.split_group && old && old.status !== x.status) db.receipts.forEach((y) => {
+        if (y.split_group !== x.split_group || y.id === x.id) return;
+        y.status = x.status; y.qb_entered_at = x.status === "entered" ? y.qb_entered_at || x.qb_entered_at : null; y.qb_entered_by = x.status === "entered" ? x.qb_entered_by : null;
+        y.duplicate_of = x.status === "duplicate" ? x.duplicate_of : null;
+      });
     }
     function logReceipt(id, action, oldData, newData) {
       db.receiptHistory.push({ id: nextId(), receipt_id: id, changed_by: currentId, changed_at: new Date().toISOString(), action, old_data: oldData, new_data: newData ? JSON.parse(JSON.stringify(newData)) : null });
@@ -933,13 +950,17 @@
         });
         save();
       },
-      async deleteReceipt(r) {
+      async deleteReceipt(r, onlyThis) {
         const x = db.receipts.find((y) => y.id === r.id);
         if (!x || (!isAdmin() && (x.user_id !== currentId || x.status !== "to_review"))) throw new Error("Already entered in QuickBooks, contact an admin");
-        db.receipts = db.receipts.filter((y) => y.id !== r.id);
-        if (x.photo_path) delete db.receiptFiles[x.photo_path];
-        logReceipt(x.id, "delete", x, null);
+        const gone = db.receipts.filter((y) => y.id === r.id || (x.split_group && !onlyThis && y.split_group === x.split_group));
+        db.receipts = db.receipts.filter((y) => !gone.includes(y));
+        if (x.photo_path && !db.receipts.some((y) => y.photo_path === x.photo_path)) delete db.receiptFiles[x.photo_path];
+        gone.forEach((y) => logReceipt(y.id, "delete", y, null));
         save();
+      },
+      async listSplit(group) {
+        return db.receipts.filter((r) => r.split_group === group).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(hydrateReceipt);
       },
       async receiptHistory(id) {
         return db.receiptHistory.filter((h) => h.receipt_id === id);
