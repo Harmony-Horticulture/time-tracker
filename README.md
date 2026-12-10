@@ -14,6 +14,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Edits or deletes their own entries until they go into a QuickBooks file
 - Downloads their own time as a branded Excel file
 - **Receipts:** sends in every receipt or invoice with a photo, scan or PDF: vendor, total (or a return/credit), date of purchase (today unless changed), the card it was paid with (Stephanie's card, Kasey's card, another card, paid personally, or an invoice not paid yet), an optional **Reimbursable** box, the client (Billable or Estimated job) or **Field/Office Supplies**, and the reason for the purchase. Their name and the time are added automatically. Before saving it warns if it looks like one anyone already sent in. People can edit or delete their own until an admin has dealt with it
+- **Mileage:** logs each work drive in three steps: the day, where they went (a client, with quick picks for clients they logged time for that day, or any place like a supply store) and the miles, with a **there and back** box that doubles them. It shows the miles and dollar amount before saving, and lists their trips by month as **Paid** or **Not paid yet**. Unpaid trips can be edited or deleted
 - Opens the report-building app from **Build a report** in the menu (set its address as `REPORT_BUILDER_URL` in `js/config.js`)
 - Opens the **SOPs** library from the menu: every SOP to read on screen or download as a PDF (it lives in the report-building app, same login)
 
@@ -26,6 +27,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - **Morning summary email** at 7 AM with the day before's receipts: photos and PDFs attached, the details laid out to copy into QuickBooks, and a **Mark complete** button for each (it opens the app to confirm). An email per receipt can be turned on too
 - **Duplicate check:** flags receipts with the same photo, the same vendor and receipt/invoice number, the same vendor and amount within 3 days, or the same amount on the same day and card. It also flags billable receipts where materials were logged on a time entry for the same client within a day, so the same purchase isn't billed twice
 - **Receipts reports** (branded Excel): **Reimbursable** (by person, any date range), **Unbilled client costs** (by client), **Likely duplicates** (pairs side by side) and a **Monthly list by card** to check against the card statement. **Settings** holds who gets the emails, which emails, and the company cards
+- **Everyone's mileage:** set the rate per mile (the federal IRS business rate, 72.5¢ for 2026), filter by dates, person and paid or not, see totals per person, download a branded Excel file (summary plus every trip) and **Mark paid**. A paid trip is locked for the person who logged it
 - Invite people and set their role, QuickBooks name and active status
 - Manage clients (QuickBooks full names, properties, one-off or recurring), materials (units, prices, retire), services (QuickBooks Product/Service, who it's for, billable or not), and review new materials people typed in
 - Update clients and services from QuickBooks export files, and materials from the Materials Price List
@@ -58,6 +60,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/07_receipts.sql` | Receipts and bills, their photo folder, history and email settings |
 | `supabase/08_time_clock.sql` | Clock in and out: punches, and the per-person on/off switch |
 | `supabase/09_admin_time.sql` | An "Admin - Name" client for each person, and the Admin - Harmony / Admin - Client services |
+| `supabase/10_mileage.sql` | Mileage log: trips, the rate per mile, and paid trips locked |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |

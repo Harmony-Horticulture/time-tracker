@@ -19,6 +19,7 @@
     check: null,
     listsTab: "clients",
     rc: null, // receipts page
+    mi: null, // mileage page
   };
 
   // ---------- small helpers ----------
@@ -218,6 +219,7 @@
     check: svg('<path d="M9 11l2.5 2.5L16 9"/><rect x="3.5" y="3.5" width="17" height="17" rx="2"/>'),
     people: svg('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7"/>'),
     lists: svg('<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>'),
+    mileage: svg('<path d="M5 17h14M6.5 17l1.6-5.2A2 2 0 0 1 10 10.4h4a2 2 0 0 1 1.9 1.4L17.5 17"/><circle cx="8" cy="18.5" r="1.5"/><circle cx="16" cy="18.5" r="1.5"/><path d="M12 3v4M9.5 5.5 12 3l2.5 2.5"/>'),
     receipts: svg('<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/>'),
     report: svg('<path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'),
     sops: svg('<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10a2 2 0 0 1 2 2v14a1.5 1.5 0 0 0-1.5-1.5h-5A1.5 1.5 0 0 1 4 17z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H14a2 2 0 0 0-2 2v14a1.5 1.5 0 0 1 1.5-1.5h5a1.5 1.5 0 0 0 1.5-1.5z"/>'),
@@ -233,6 +235,7 @@
       { id: "log", label: "Log time" },
       { id: "mytime", label: "My time" },
       { id: "receipts", label: "Receipts" },
+      { id: "mileage", label: "Mileage" },
     ];
     if (isAdmin()) items.push({ id: "review", label: "Time reports", admin: true }, { id: "check", label: "Consultant check", admin: true }, { id: "people", label: "People", admin: true }, { id: "lists", label: "Lists", admin: true });
     return items;
@@ -249,7 +252,7 @@
     if (!shownAdmin) side += reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`);
     $("#sideNav").innerHTML = side;
     const bottom = items.map((i) => `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${esc(i.label)}</button>`);
-    bottom.splice(3, 0, reportLink("nav-link", "Report"), sopsLink("nav-link", "SOPs"));
+    bottom.splice(4, 0, reportLink("nav-link", "Report"), sopsLink("nav-link", "SOPs"));
     $("#bottomNav").innerHTML = bottom.join("");
     $$("[data-view]").forEach((b) => (b.onclick = () => go(b.dataset.view)));
   }
@@ -258,8 +261,258 @@
     state.view = view;
     $$(".view").forEach((v) => v.classList.toggle("hidden", v.id !== "view-" + view));
     renderNav();
-    ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists, receipts: renderReceipts })[view]();
+    ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists, receipts: renderReceipts, mileage: renderMileage })[view]();
     window.scrollTo(0, 0);
+  }
+
+  // =====================================================================
+  // Mileage (supabase/10_mileage.sql). Harmony pays mileage, not fuel.
+  // Kept deliberately plain: where, how many miles, save.
+  // =====================================================================
+  const fmtMi = (n) => (Math.round((n || 0) * 10) / 10).toLocaleString("en-US", { maximumFractionDigits: 1 });
+  const monthLabel = (ym) => parseISO(ym + "-01").toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const monthEnd = (ym) => { const d = parseISO(ym + "-01"); d.setMonth(d.getMonth() + 1); d.setDate(0); return isoDate(d); };
+  const addMonths = (ym, n) => { const d = parseISO(ym + "-01"); d.setMonth(d.getMonth() + n); return isoDate(d).slice(0, 7); };
+  const blankTrip = () => ({ id: null, trip_date: today(), client_id: null, place: "", miles: "", round_trip: false, note: "" });
+
+  async function renderMileage() {
+    const el = $("#view-mileage");
+    if (!state.mi) state.mi = { tab: "mine", form: blankTrip(), month: today().slice(0, 7), rate: undefined, all: { from: monthStart(), to: today(), userId: "", paid: "unpaid" } };
+    const mi = state.mi;
+    if (mi.rate === undefined) { try { mi.rate = await S.mileageRate(); } catch (e) { mi.rate = null; } }
+    const tabs = [["mine", "My mileage"]];
+    if (isAdmin()) tabs.push(["everyone", "Everyone's mileage"]);
+    if (!tabs.some((t) => t[0] === mi.tab)) mi.tab = "mine";
+    el.innerHTML = `
+      <div class="page-head"><div><p class="eyebrow">Harmony pays for the miles you drive for work</p><h1>Mileage</h1></div></div>
+      ${tabs.length > 1 ? `<div class="tabs">${tabs.map(([id, label]) => `<button type="button" data-mitab="${id}" class="${mi.tab === id ? "active" : ""}">${esc(label)}</button>`).join("")}</div>` : ""}
+      <div id="miBody"></div>`;
+    $$("[data-mitab]", el).forEach((b) => (b.onclick = () => { mi.tab = b.dataset.mitab; renderMileage(); }));
+    if (mi.tab === "everyone") return renderMileageAdmin($("#miBody"));
+    renderTripForm($("#miBody"));
+  }
+
+  function renderTripForm(body) {
+    const mi = state.mi;
+    const f = mi.form;
+    const client = clientById(f.client_id);
+    const whereText = client ? client.name : f.place || "";
+    const rateTxt = mi.rate != null ? `$${Number(mi.rate).toFixed(3).replace(/0$/, "")} a mile` : "";
+    body.innerHTML = `
+      <div class="card">
+        <h2 style="margin-top:0">${f.id ? "Change this trip" : "Log a trip"}</h2>
+        <p class="small muted" style="margin-top:0">Add each drive you make for work: to a client, to pick up supplies, or between jobs.</p>
+        <div class="field"><label for="miDate">1. What day? <span class="req">*</span></label>
+          <input type="date" id="miDate" value="${esc(f.trip_date)}" max="${today()}"></div>
+        <div class="field"><label for="miWhere">2. Where did you go? <span class="req">*</span></label>
+          <div id="miChips" class="btn-row" style="margin-bottom:8px"></div>
+          <input type="text" id="miWhere" list="miClientList" autocomplete="off" placeholder="Start typing a client, or type a place like Home Depot" value="${esc(whereText)}">
+          <datalist id="miClientList">${state.lists.clients.filter((c) => c.active && !isAdminClient(c)).map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist>
+          <p class="hint" id="miWhereHint">${client ? "Client: " + esc(client.name) : whereText ? "Place: " + esc(whereText) : ""}</p></div>
+        <div class="field"><label for="miMiles">3. How many miles? <span class="req">*</span></label>
+          <input type="number" id="miMiles" inputmode="decimal" min="0.1" max="1000" step="0.1" placeholder="e.g. 12.5" value="${esc(f.miles)}" style="max-width:180px">
+          <p class="hint">Check your trip meter, or look up the drive in Google Maps.</p></div>
+        <div class="field"><label class="check" style="font-size:1.05rem"><input type="checkbox" id="miRound" ${f.round_trip ? "checked" : ""}> I drove there and back (doubles the miles)</label></div>
+        <div class="field"><label for="miNote">Note <span class="muted small">(optional)</span></label>
+          <input type="text" id="miNote" maxlength="300" placeholder="e.g. picked up mulch for the Smith job" value="${esc(f.note || "")}"></div>
+        <p id="miTotal" class="stat" style="margin:4px 0 14px"></p>
+        <p class="error-text" id="miErr"></p>
+        <div class="btn-row">
+          <button type="button" id="miSave" style="font-size:1.05rem;padding:12px 22px">${f.id ? "Save changes" : "Save trip"}</button>
+          ${f.id ? `<button type="button" class="secondary" id="miCancel">Cancel</button>` : ""}
+        </div>
+      </div>
+      <div class="card">
+        <div class="page-head" style="margin:0 0 6px">
+          <h2 style="margin:0">My trips · ${esc(monthLabel(mi.month))}</h2>
+          <div class="week-nav">
+            <button type="button" class="secondary small" id="miPrev" aria-label="Previous month">◀</button>
+            <button type="button" class="secondary small" id="miThis">This month</button>
+            <button type="button" class="secondary small" id="miNext" aria-label="Next month">▶</button>
+          </div>
+        </div>
+        <div id="miList" class="muted">Loading…</div>
+      </div>`;
+
+    const where = $("#miWhere");
+    const readWhere = () => {
+      const v = where.value.trim();
+      const c = state.lists.clients.find((x) => x.active && x.name.toLowerCase() === v.toLowerCase());
+      f.client_id = c ? c.id : null;
+      f.place = c ? "" : v;
+      $("#miWhereHint").textContent = c ? "Client: " + c.name : v ? "Place: " + v : "";
+    };
+    const showTotal = () => {
+      const m = Number($("#miMiles").value);
+      const total = m > 0 ? m * ($("#miRound").checked ? 2 : 1) : 0;
+      const box = $("#miTotal");
+      if (!total) { box.innerHTML = `<span class="label">This trip</span><div class="small muted">Fill in the miles to see what you'll be paid${rateTxt ? " (" + esc(rateTxt) + ")" : ""}.</div>`; return; }
+      box.innerHTML = `<span class="label">This trip</span><div class="num">${fmtMi(total)} miles${mi.rate != null ? " · " + money(total * mi.rate) : ""}</div>${rateTxt ? `<div class="small muted">at ${esc(rateTxt)}, the federal (IRS) rate</div>` : ""}`;
+    };
+    body.addEventListener("input", () => { if ($("#miErr")) $("#miErr").textContent = ""; });
+    where.addEventListener("input", readWhere);
+    where.addEventListener("change", readWhere);
+    $("#miMiles").addEventListener("input", showTotal);
+    $("#miRound").addEventListener("change", showTotal);
+    showTotal();
+
+    // Quick picks: clients you logged time for that day
+    const drawChips = async () => {
+      const day = $("#miDate").value;
+      let rows = [];
+      try { rows = await S.listEntries({ userId: state.me.id, from: day, to: day }); } catch (e) { rows = []; }
+      const seen = [];
+      rows.forEach((e) => { const c = clientById(e.client_id); if (c && !isAdminClient(c) && !seen.includes(c)) seen.push(c); });
+      const box = $("#miChips");
+      if (!box) return;
+      box.innerHTML = seen.length ? `<span class="small muted" style="width:100%">You logged time here that day. Tap one:</span>` + seen.slice(0, 6).map((c) => `<button type="button" class="secondary small" data-michip="${c.id}">${esc(c.name)}</button>`).join("") : "";
+      $$("[data-michip]", box).forEach((b) => (b.onclick = () => { where.value = clientById(b.dataset.michip).name; readWhere(); $("#miMiles").focus(); }));
+    };
+    $("#miDate").addEventListener("change", drawChips);
+    drawChips();
+
+    $("#miSave").onclick = async () => {
+      readWhere();
+      Object.assign(f, { trip_date: $("#miDate").value, miles: $("#miMiles").value, round_trip: $("#miRound").checked, note: $("#miNote").value });
+      $("#miErr").textContent = "";
+      const btn = $("#miSave");
+      btn.disabled = true;
+      try {
+        await S.saveTrip(f);
+        const total = Number(f.miles) * (f.round_trip ? 2 : 1);
+        toast(f.id ? "Trip updated." : `Saved: ${fmtMi(total)} miles${mi.rate != null ? ", " + money(total * mi.rate) : ""}.`);
+        mi.month = f.trip_date.slice(0, 7);
+        mi.form = blankTrip();
+        mi.adminRows = null;
+        renderMileage();
+      } catch (e) { $("#miErr").textContent = S.friendlyError(e); btn.disabled = false; }
+    };
+    if ($("#miCancel")) $("#miCancel").onclick = () => { mi.form = blankTrip(); renderMileage(); };
+    $("#miPrev").onclick = () => { mi.month = addMonths(mi.month, -1); renderTripForm(body); };
+    $("#miNext").onclick = () => { mi.month = addMonths(mi.month, 1); renderTripForm(body); };
+    $("#miThis").onclick = () => { mi.month = today().slice(0, 7); renderTripForm(body); };
+    drawMyTrips();
+  }
+
+  async function drawMyTrips() {
+    const mi = state.mi;
+    let rows = [];
+    try { rows = await S.listTrips({ userId: state.me.id, from: mi.month + "-01", to: monthEnd(mi.month) }); } catch (e) { const b = $("#miList"); if (b) b.textContent = S.friendlyError(e); return; }
+    const box = $("#miList");
+    if (!box) return;
+    box.classList.remove("muted");
+    const miles = rows.reduce((n, t) => n + t.total_miles, 0);
+    const amt = rows.reduce((n, t) => n + (t.amount || 0), 0);
+    const unpaid = rows.filter((t) => !t.paid_at).reduce((n, t) => n + (t.amount || 0), 0);
+    box.innerHTML = !rows.length ? `<p class="muted">No trips this month yet.</p>` : `
+      <div class="stat-row">
+        <div class="stat"><div class="label">Miles</div><div class="num">${fmtMi(miles)}</div></div>
+        <div class="stat"><div class="label">Total</div><div class="num">${money(amt)}</div></div>
+        <div class="stat"><div class="label">Not paid yet</div><div class="num">${money(unpaid)}</div></div>
+      </div>
+      ${rows.map((t) => `
+        <div class="entry">
+          <div>
+            <div class="title">${esc(t.where || "Trip")}</div>
+            <div class="meta">${esc(niceDate(t.trip_date))} · ${fmtMi(t.miles)} mi${t.round_trip ? " there and back" : " one way"}${t.note ? " · " + esc(t.note) : ""}</div>
+            <div class="meta">${t.paid_at ? `<span class="badge">Paid ${esc(niceDate(t.paid_at.slice(0, 10)))}</span>` : `<span class="badge oneoff">Not paid yet</span>`}</div>
+          </div>
+          <div style="text-align:right">
+            <div class="hrs">${fmtMi(t.total_miles)} mi</div>
+            <div class="small">${t.amount != null ? money(t.amount) : ""}</div>
+            ${!t.paid_at ? `<div class="btn-row" style="justify-content:flex-end;margin-top:6px"><button type="button" class="secondary small" data-miedit="${t.id}">Edit</button><button type="button" class="secondary small" data-midel="${t.id}">Delete</button></div>` : ""}
+          </div>
+        </div>`).join("")}`;
+    const find = (id) => rows.find((t) => t.id === id);
+    $$("[data-miedit]", box).forEach((b) => (b.onclick = () => {
+      const t = find(b.dataset.miedit);
+      mi.form = { id: t.id, trip_date: t.trip_date, client_id: t.client_id, place: t.place || "", miles: t.miles, round_trip: t.round_trip, note: t.note || "" };
+      renderMileage();
+    }));
+    $$("[data-midel]", box).forEach((b) => (b.onclick = async () => {
+      const t = find(b.dataset.midel);
+      if (!(await confirmBox("Delete this trip?", `${t.where}, ${fmtMi(t.total_miles)} miles on ${niceDate(t.trip_date)}.`, "Delete"))) return;
+      try { await S.deleteTrip(t.id); toast("Trip deleted."); mi.adminRows = null; renderMileage(); } catch (e) { fail(e); }
+    }));
+  }
+
+  // ---------- admin: everyone's mileage ----------
+  async function renderMileageAdmin(body) {
+    const mi = state.mi;
+    const a = mi.all;
+    body.innerHTML = `
+      <div class="card">
+        <h2 style="margin-top:0">Rate per mile</h2>
+        <p class="small muted" style="margin-top:0">Use the federal (IRS) business rate. It's 72.5¢ for 2026; the IRS posts the new rate each December. A new rate applies to trips saved after you change it. Trips already saved keep their rate.</p>
+        <div class="btn-row"><span>$</span><input type="number" id="miRate" step="0.001" min="0" max="5" value="${mi.rate != null ? esc(mi.rate) : ""}" style="max-width:120px"><span class="muted">a mile</span><button type="button" class="secondary" id="miRateSave">Save rate</button></div>
+      </div>
+      <div class="card">
+        <div class="grid4">
+          <div class="field"><label for="maFrom">From</label><input type="date" id="maFrom" value="${esc(a.from)}"></div>
+          <div class="field"><label for="maTo">To</label><input type="date" id="maTo" value="${esc(a.to)}"></div>
+          <div class="field"><label for="maWho">Person</label><select id="maWho"><option value="">Everyone</option>${state.profiles.map((p) => `<option value="${p.id}" ${a.userId === p.id ? "selected" : ""}>${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
+          <div class="field"><label for="maPaid">Show</label><select id="maPaid">${[["unpaid", "Not paid yet"], ["paid", "Paid"], ["", "All trips"]].map(([v, l]) => `<option value="${v}" ${a.paid === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+        </div>
+        <div id="maBody" class="muted">Loading…</div>
+      </div>`;
+    $("#miRateSave").onclick = async () => {
+      const v = $("#miRate").value;
+      if (v !== "" && !(Number(v) >= 0 && Number(v) <= 5)) return toast("Enter the rate in dollars, like 0.725.", true);
+      try { await S.saveMileageRate(v); mi.rate = v === "" ? null : Number(v); toast("Rate saved."); } catch (e) { fail(e); }
+    };
+    ["maFrom", "maTo", "maWho", "maPaid"].forEach((id) => ($("#" + id).onchange = () => {
+      Object.assign(a, { from: $("#maFrom").value, to: $("#maTo").value, userId: $("#maWho").value, paid: $("#maPaid").value });
+      renderMileageAdmin(body);
+    }));
+    let rows = [];
+    try { rows = await S.listTrips({ from: a.from, to: a.to, userId: a.userId || undefined, paid: a.paid || undefined }); } catch (e) { $("#maBody").textContent = S.friendlyError(e); return; }
+    const box = $("#maBody");
+    if (!box) return;
+    box.classList.remove("muted");
+    const people = Array.from(new Set(rows.map((t) => t.person_name)));
+    const sum = (arr, k) => arr.reduce((n, t) => n + (t[k] || 0), 0);
+    box.innerHTML = !rows.length ? `<p class="muted">No trips match.</p>` : `
+      <div class="table-wrap"><table>
+        <thead><tr><th>Person</th><th style="text-align:right">Trips</th><th style="text-align:right">Miles</th><th style="text-align:right">Amount</th><th style="text-align:right">Not paid yet</th></tr></thead>
+        <tbody>${people.map((p) => { const m = rows.filter((t) => t.person_name === p); return `<tr><td>${esc(p)}</td><td style="text-align:right">${m.length}</td><td style="text-align:right">${fmtMi(sum(m, "total_miles"))}</td><td style="text-align:right">${money(sum(m, "amount"))}</td><td style="text-align:right">${money(sum(m.filter((t) => !t.paid_at), "amount"))}</td></tr>`; }).join("")}
+          <tr><th>Total</th><th style="text-align:right">${rows.length}</th><th style="text-align:right">${fmtMi(sum(rows, "total_miles"))}</th><th style="text-align:right">${money(sum(rows, "amount"))}</th><th style="text-align:right">${money(sum(rows.filter((t) => !t.paid_at), "amount"))}</th></tr></tbody>
+      </table></div>
+      <div class="btn-row" style="margin:14px 0">
+        <button type="button" id="maExport">Download Excel</button>
+        <button type="button" class="secondary" id="maPay" disabled>Mark checked trips paid</button>
+        <button type="button" class="secondary" id="maUnpay" disabled>Mark checked trips not paid</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th><input type="checkbox" id="maAll" aria-label="Check all"></th><th>Date</th><th>Person</th><th>Where</th><th style="text-align:right">Miles paid</th><th style="text-align:right">Amount</th><th>Paid</th><th></th></tr></thead>
+        <tbody>${rows.map((t) => `<tr>
+          <td><input type="checkbox" data-mapick="${t.id}" aria-label="Check this trip"></td>
+          <td>${esc(niceDate(t.trip_date))}</td><td>${esc(t.person_name)}</td>
+          <td>${esc(t.where)}${t.note ? `<div class="small muted">${esc(t.note)}</div>` : ""}</td>
+          <td style="text-align:right">${fmtMi(t.total_miles)}${t.round_trip ? `<div class="small muted">${fmtMi(t.miles)} × 2</div>` : ""}</td>
+          <td style="text-align:right">${t.amount != null ? money(t.amount) : "—"}</td>
+          <td>${t.paid_at ? esc(niceDate(t.paid_at.slice(0, 10))) : `<span class="badge oneoff">Not yet</span>`}</td>
+          <td><button type="button" class="secondary small" data-madel="${t.id}">Delete</button></td>
+        </tr>`).join("")}</tbody>
+      </table></div>`;
+    if (!rows.length) return;
+    const picked = () => $$("[data-mapick]", box).filter((c) => c.checked).map((c) => c.dataset.mapick);
+    const sync = () => { const n = picked().length; $("#maPay").disabled = !n; $("#maUnpay").disabled = !n; $("#maPay").textContent = n ? `Mark ${n} paid` : "Mark checked trips paid"; };
+    $$("[data-mapick]", box).forEach((c) => (c.onchange = sync));
+    $("#maAll").onchange = (e) => { $$("[data-mapick]", box).forEach((c) => (c.checked = e.target.checked)); sync(); };
+    $("#maExport").onclick = () => Exports.exportMileage(rows, { from: a.from, to: a.to, title: "Mileage" }).catch(fail);
+    const mark = async (paid) => {
+      const ids = picked();
+      const amt = sum(rows.filter((t) => ids.includes(t.id)), "amount");
+      if (!(await confirmBox(paid ? "Mark these trips paid?" : "Mark these trips not paid?", `${ids.length} trip${ids.length === 1 ? "" : "s"}, ${money(amt)}.${paid ? " People can't change a trip once it's paid." : ""}`, paid ? "Mark paid" : "Mark not paid"))) return;
+      try { await S.markTripsPaid(ids, paid); toast("Updated."); renderMileageAdmin(body); } catch (e) { fail(e); }
+    };
+    $("#maPay").onclick = () => mark(true);
+    $("#maUnpay").onclick = () => mark(false);
+    $$("[data-madel]", box).forEach((b) => (b.onclick = async () => {
+      const t = rows.find((x) => x.id === b.dataset.madel);
+      if (!(await confirmBox("Delete this trip?", `${t.person_name}: ${t.where}, ${fmtMi(t.total_miles)} miles on ${niceDate(t.trip_date)}. This can't be undone.`, "Delete"))) return;
+      try { await S.deleteTrip(t.id); toast("Trip deleted."); renderMileageAdmin(body); } catch (e) { fail(e); }
+    }));
   }
 
   async function startApp() {
