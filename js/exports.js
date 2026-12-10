@@ -177,6 +177,56 @@
     await download(wb, filename);
   }
 
+  // Yearly time card: one workbook per person per year, a Summary tab and a tab per month
+  const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  async function exportYear(entries, { person, year, clock }) {
+    const wb = new ExcelJS.Workbook();
+    const used = new Set();
+    const list = entries.slice().sort(byDateAsc);
+    const byMonth = MONTHS.map((_, i) => list.filter((e) => Number(e.entry_date.slice(5, 7)) === i + 1));
+    const now = new Date();
+    const lastMonth = Number(year) < now.getFullYear() ? 12 : Number(year) > now.getFullYear() ? 0 : now.getMonth() + 1;
+    await brandedSheet(wb, used, {
+      name: "Summary", title: `${person} ${year} time card`, subtitle: `Hours by month, January to December ${year}`,
+      columns: [
+        { header: "Month", key: "month", width: 18 },
+        { header: "Entries", key: "count", width: 10, align: "right" },
+        { header: "Hours", key: "hours", width: 10, numFmt: HOURS, align: "right" },
+        { header: "Not yet in QuickBooks", key: "open", width: 14, numFmt: HOURS, align: "right" },
+      ],
+      rows: MONTHS.map((m, i) => ({ month: `${m} ${year}`, count: byMonth[i].length, hours: sumHours(byMonth[i]), open: sumHours(byMonth[i].filter((e) => !e.qb_exported_at)) })),
+      totals: { month: "Total", count: list.length, hours: sumHours(list), open: sumHours(list.filter((e) => !e.qb_exported_at)) },
+    });
+    for (let i = 0; i < 12; i++) {
+      if (i + 1 > lastMonth && !byMonth[i].length) continue; // months that haven't happened yet
+      await brandedSheet(wb, used, {
+        name: `${MONTHS[i]} ${year}`, title: `${MONTHS[i]} ${year}`, subtitle: person,
+        columns: entryColumns(false), rows: byMonth[i].map(entryRow),
+        totals: { date: "Total", hours: sumHours(byMonth[i]) }, emptyText: "No time logged this month.",
+      });
+    }
+    if (clock && clock.length) {
+      const fmtT = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "");
+      const rows = clock.slice().sort((a, b) => a.clock_in.localeCompare(b.clock_in)).map((c) => {
+        const d = new Date(c.clock_in);
+        const hrs = c.clock_out ? (new Date(c.clock_out) - d) / 3600000 : null;
+        return { date: new Date(d.getFullYear(), d.getMonth(), d.getDate()), in: fmtT(c.clock_in), out: c.clock_out ? fmtT(c.clock_out) : "Still clocked in", hours: hrs, note: c.note || "" };
+      });
+      await brandedSheet(wb, used, {
+        name: "Clock punches", title: "Clock punches", subtitle: `${person} · ${year}`,
+        columns: [
+          { header: "Date", key: "date", width: 12, numFmt: DATE },
+          { header: "Clock in", key: "in", width: 12 },
+          { header: "Clock out", key: "out", width: 16 },
+          { header: "Hours", key: "hours", width: 10, numFmt: HOURS, align: "right" },
+          { header: "Note", key: "note", width: 40, wrap: true },
+        ],
+        rows, totals: { date: "Total", hours: rows.reduce((t, r) => t + (r.hours || 0), 0) },
+      });
+    }
+    await download(wb, `${person} Time Card ${year}.xlsx`);
+  }
+
   // TT-19: summary tab + one tab per person; people with no time show 0
   async function exportTimeByPerson(entries, people, { from, to }) {
     const wb = new ExcelJS.Workbook();
@@ -590,5 +640,5 @@
     await download(wb, `Harmony Horticulture Reimbursable Receipts ${from || "start"} to ${to || "today"}.xlsx`);
   }
 
-  window.Exports = { exportEntries, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
+  window.Exports = { exportEntries, exportYear, exportTimeByPerson, exportClientSummary, exportAllClientSummaries, exportQuickBooks, quickBooksCheck, exportConsultantCheck, exportReceipts, exportUnbilledCosts, exportReceiptDuplicates, exportReceiptsByCard, exportReimbursable };
 })();
