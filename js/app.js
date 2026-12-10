@@ -1883,7 +1883,7 @@
           <div class="field"><label for="rqType">Type</label>
             <select id="rqType"><option value="">All types</option>${RC_ALL_TYPES.map(([v, l]) => `<option value="${v}" ${q.type === v ? "selected" : ""}>${l}</option>`).join("")}<option value="bills" ${q.type === "bills" ? "selected" : ""}>Invoices only</option><option value="unbilled" ${q.type === "unbilled" ? "selected" : ""}>Billable, not billed yet</option><option value="reimb" ${q.type === "reimb" ? "selected" : ""}>Reimbursable, not paid back</option></select></div>
           <div class="field"><label for="rqPerson">Sent in by</label>
-            <select id="rqPerson"><option value="">Everyone</option>${state.profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === q.userId ? "selected" : ""}>${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
+            <select id="rqPerson"><option value="">All people</option>${state.profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === q.userId ? "selected" : ""}>${esc(p.full_name || p.email)}</option>`).join("")}</select></div>
           <div class="field"><label for="rqClient">Client</label>
             <input id="rqClient" list="rqClientList" placeholder="All clients" value="${esc(client ? client.name : "")}">
             <datalist id="rqClientList">${state.lists.clients.map((c) => `<option value="${esc(c.name)}">`).join("")}</datalist></div>
