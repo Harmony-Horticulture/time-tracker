@@ -56,6 +56,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/04_quickbooks_lists_and_site_minimum.sql` | One-off customers, site minimum amount, services and materials from your files |
 | `supabase/05_fix_access.sql` | Lets signed-in people reach the tables and makes sure there's an admin |
 | `supabase/07_receipts.sql` | Receipts and bills, their photo folder, history and email settings |
+| `supabase/08_time_clock.sql` | Clock in and out: punches, and the per-person on/off switch |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |

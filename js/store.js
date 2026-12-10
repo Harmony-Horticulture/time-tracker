@@ -61,6 +61,9 @@
     if (/permission denied for (table|function|sequence|schema)/i.test(msg)) return "The database is blocking the app. In Supabase, run supabase/05_fix_access.sql in the SQL Editor (see docs/SETUP.md).";
     if (/row-level security|permission denied/i.test(msg)) return "You don't have permission to do that.";
     if (/Invalid login credentials/i.test(msg)) return "That email and password don't match.";
+    if (/time_clock_one_open/.test(msg)) return "You're already clocked in.";
+    if (/time_clock_order/.test(msg)) return "Clock out has to be after clock in.";
+    if (/time_clock_length/.test(msg)) return "One stretch can't be longer than 24 hours.";
     if (/duplicate key/i.test(msg)) return "That name is already on the list.";
     if (/does not exist|schema cache|PGRST20/i.test(msg)) return "The database isn't set up yet. Run supabase/01_schema.sql and 02_seed.sql in the Supabase SQL Editor (see docs/SETUP.md).";
     if (/Failed to fetch|NetworkError/i.test(msg)) return "Can't reach the database. Check your internet connection and try again.";
@@ -416,6 +419,29 @@
         if (data && data.error) throw new Error(data.error);
         return data;
       },
+
+      // ---------- clock in and out ----------
+      async listClock(f = {}) {
+        let q = sb.from("time_clock").select("*").order("clock_in", { ascending: false });
+        if (f.userId) q = q.eq("user_id", f.userId);
+        if (f.from) q = q.gte("clock_in", f.from);
+        if (f.to) q = q.lt("clock_in", f.to);
+        return check(await q.limit(500));
+      },
+      async openClock(userId) {
+        return check(await sb.from("time_clock").select("*").eq("user_id", userId).is("clock_out", null).maybeSingle());
+      },
+      async clockIn(userId) {
+        return check(await sb.from("time_clock").insert({ user_id: userId }).select().single());
+      },
+      async saveClock(row) {
+        const patch = { clock_in: row.clock_in, clock_out: row.clock_out || null, note: row.note || null };
+        if (row.id) return check(await sb.from("time_clock").update(patch).eq("id", row.id).select().single());
+        return check(await sb.from("time_clock").insert({ ...patch, user_id: row.user_id }).select().single());
+      },
+      async deleteClock(id) {
+        await check(await sb.from("time_clock").delete().eq("id", id));
+      },
     };
   }
 
@@ -433,7 +459,7 @@
     function seed() {
       const base = window.HH_DEMO_DATA || { clients: [], materials: [] };
       const people = [
-        { id: "u-krista", email: "krista@example.com", full_name: "Krista", role: "admin", qb_name: "Krista", active: true },
+        { id: "u-krista", email: "krista@example.com", full_name: "Krista", role: "admin", qb_name: "Krista", active: true, clock_on: true },
         { id: "u-kasey", email: "kasey@example.com", full_name: "Kasey Harman", role: "admin", qb_name: "Kasey Harman", active: true },
         { id: "u-robbie", email: "robbie@example.com", full_name: "Robbie Stephens", role: "consultant", qb_name: "Robbie Stephens", active: true },
         { id: "u-kristen", email: "kristen@example.com", full_name: "Kristen Battafarano", role: "consultant", qb_name: "Kristen Battafarano", active: false },
@@ -849,6 +875,36 @@
       },
       async notifyReceipt() {
         return { ok: true, demo: true }; // demo mode doesn't send email
+      },
+
+      // ---------- clock in and out ----------
+      async listClock(f = {}) {
+        db.clock = db.clock || [];
+        return db.clock.filter((c) => (isAdmin() || c.user_id === currentId) && (!f.userId || c.user_id === f.userId) &&
+          (!f.from || c.clock_in >= f.from) && (!f.to || c.clock_in < f.to)).sort((a, b) => (a.clock_in < b.clock_in ? 1 : -1)).map((c) => ({ ...c }));
+      },
+      async openClock(userId) {
+        db.clock = db.clock || [];
+        const c = db.clock.find((x) => x.user_id === userId && !x.clock_out);
+        return c ? { ...c } : null;
+      },
+      async clockIn(userId) {
+        db.clock = db.clock || [];
+        if (db.clock.some((x) => x.user_id === userId && !x.clock_out)) throw new Error("You're already clocked in.");
+        const row = { id: uid(), user_id: userId, clock_in: new Date().toISOString(), clock_out: null, note: null };
+        db.clock.push(row); save(); return { ...row };
+      },
+      async saveClock(row) {
+        db.clock = db.clock || [];
+        if (row.clock_out && !(row.clock_out > row.clock_in)) throw new Error("Clock out has to be after clock in.");
+        if (row.clock_out && Date.parse(row.clock_out) - Date.parse(row.clock_in) > 24 * 3600000) throw new Error("One stretch can't be longer than 24 hours.");
+        let c = row.id && db.clock.find((x) => x.id === row.id);
+        if (!c) { c = { id: uid(), user_id: row.user_id || currentId }; db.clock.push(c); }
+        Object.assign(c, { clock_in: row.clock_in, clock_out: row.clock_out || null, note: row.note || null });
+        save(); return { ...c };
+      },
+      async deleteClock(id) {
+        db.clock = (db.clock || []).filter((x) => x.id !== id); save();
       },
     };
   }

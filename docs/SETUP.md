@@ -111,6 +111,13 @@ The **Receipts** page lets everyone send in a receipt or invoice with a photo, s
 
 The **Mark complete** button in the emails opens the app on that receipt and asks to confirm, so an email scanner following the link can't mark anything by itself.
 
+## 11. Clock in and out (optional, per person)
+
+1. In the SQL Editor, run [`supabase/08_time_clock.sql`](../supabase/08_time_clock.sql). Safe to run more than once.
+2. In the app, open **People > Team**, tick **Clock in/out** for each person who wants it and click **Save**.
+
+That person gets a **Clock in** / **Clock out** button at the top of **Log time**, with a running timer that follows them across devices. After clocking out, **Log this time** fills in the hours (to the nearest quarter hour) and the date. **My time** shows each day's punches and totals, and **Add a missed punch** or **Edit** fixes a forgotten one. Clock punches are separate from time entries and never go to QuickBooks.
+
 ---
 
 ## Put the app on your phone
