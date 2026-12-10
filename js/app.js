@@ -1736,7 +1736,7 @@
         <div class="field"><label>What's it for? <span class="req">*</span></label>
           <div class="rc-types two" role="radiogroup">
             <label class="rc-type ${forWhat === "client" ? "active" : ""}"><input type="radio" name="rcFor" value="client" ${forWhat === "client" ? "checked" : ""}><strong>A client</strong><span class="small muted">Materials, plants or services for one client</span></label>
-            <label class="rc-type ${forWhat === "supplies" ? "active" : ""}"><input type="radio" name="rcFor" value="supplies" ${forWhat === "supplies" ? "checked" : ""}><strong>Field/Office Supplies</strong><span class="small muted">Not for one client: fuel, water, tools, office</span></label>
+            <label class="rc-type ${forWhat === "supplies" ? "active" : ""}"><input type="radio" name="rcFor" value="supplies" ${forWhat === "supplies" ? "checked" : ""}><strong>Field/Office Supplies</strong><span class="small muted">Not for one client: water, tools, office</span></label>
           </div>
         </div>
         ${forWhat === "client" ? `
