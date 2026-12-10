@@ -1636,7 +1636,7 @@
   ];
   const RC_ALL_TYPES = RC_TYPES.concat([["overhead", "Field/Office Supplies", ""]]);
   const rcTypeLabel = (t) => (RC_ALL_TYPES.find((x) => x[0] === t) || [t, t])[1];
-  const RC_PAID = { card: "Company card", personal: "Paid personally", account: "Invoice to pay" };
+  const RC_PAID = { card: "Company card", personal: "Paid myself, needs reimbursement", account: "Invoice to pay" };
   const paidText = (r) => (r.paid_with === "card" ? `${r.card_name || "Company card"}${r.card_last4 ? " " + r.card_last4 : ""}` : RC_PAID[r.paid_with] || r.paid_with);
   const kindLabel = (r) => (r.kind === "bill" ? "Invoice" : "Receipt");
   const RC_STATUS = { to_review: ["To review", "pending"], entered: ["Complete: in QuickBooks", "approved"], duplicate: ["Set aside: duplicate", "sent"] };
@@ -1649,7 +1649,7 @@
 
   function blankReceipt() {
     return {
-      id: null, kind: "receipt", vendor: "", amount: "", isReturn: false, purchase_date: today(), due_date: "", paid_with: "card", card_name: lastCard().name, card_last4: lastCard().last4, reimbursable: false, forWhat: "",
+      id: null, kind: "receipt", vendor: "", amount: "", isReturn: false, purchase_date: today(), due_date: "", paid_with: "", card_name: null, card_last4: null, reimbursable: false, forWhat: "",
       ref_number: "", cost_type: "", client_id: null, property: "", notes: "", file: null, previewUrl: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
     };
   }
@@ -1704,8 +1704,13 @@
           <button type="button" data-kind="receipt" class="${!isBill ? "active" : ""}" role="radio" aria-checked="${!isBill}">Receipt</button>
           <button type="button" data-kind="bill" class="${isBill ? "active" : ""}" role="radio" aria-checked="${isBill}">Invoice</button>
         </div>
-        <div class="field"><label for="rcFile">Photo, scan or PDF</label>
-          <input type="file" id="rcFile" accept="image/*,application/pdf">
+        <div class="field"><label>Photo, scan or PDF</label>
+          <div class="btn-row rc-pick">
+            <label class="btn" for="rcCam">📷 Take a photo</label>
+            <label class="btn secondary" for="rcFile">Choose a file</label>
+          </div>
+          <input type="file" id="rcCam" accept="image/*" capture="environment" class="sr-file">
+          <input type="file" id="rcFile" accept="image/*,application/pdf" class="sr-file">
           <div id="rcPreview" class="rc-preview">${f.previewUrl && !isPdf ? `<img src="${esc(f.previewUrl)}" alt="Receipt photo">` : ""}${fileLabel ? `<span class="small muted">${esc(fileLabel)}${f.id && !f.file ? " (choose a new file to replace it)" : ""}</span>` : `<span class="small muted">On a phone you can take a photo or pick a file. If you don't have the receipt yet, send the details now and add it when you do.</span>`}</div>
         </div>
         <div class="grid2">
@@ -1724,15 +1729,16 @@
         <div class="grid2">
           <div class="field"><label for="rcPaid">Paid with <span class="req">*</span></label>
             <select id="rcPaid">
+              <option value="" disabled ${!pk ? "selected" : ""}>Pick one</option>
               ${cards.map((c, i) => `<option value="card:${i}" ${pk === "card:" + i ? "selected" : ""}>${esc(cardLabel(c))}</option>`).join("")}
               <option value="card:other" ${pk === "card:other" ? "selected" : ""}>Another company card</option>
-              <option value="personal" ${pk === "personal" ? "selected" : ""}>I paid myself</option>
+              <option value="personal" ${pk === "personal" ? "selected" : ""}>I paid for this - need reimbursement</option>
               ${isBill ? `<option value="account" ${pk === "account" ? "selected" : ""}>Not paid yet (invoice to pay)</option>` : ""}
             </select></div>
           ${pk === "card:other" ? `<div class="field"><label for="rcCard">Card, last 4 digits</label><input id="rcCard" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" value="${esc(f.card_last4 || "")}"></div>` :
             isBill && pk === "account" ? `<div class="field"><label for="rcDue">Due date</label><input id="rcDue" type="date" value="${esc(f.due_date || "")}"></div>` : "<div></div>"}
         </div>
-        <div class="field"><label class="check"><input type="checkbox" id="rcReimb" ${f.reimbursable ? "checked" : ""}> Reimbursable: pay me back for this</label></div>
+        <div class="field"><label class="check"><input type="checkbox" id="rcReimb" ${f.reimbursable || pk === "personal" ? "checked" : ""} ${pk === "personal" ? "disabled" : ""}> Reimbursable: pay me back for this</label>${pk === "personal" ? `<div class="hint">Marked reimbursable because you paid for it yourself.</div>` : ""}</div>
         <div class="field"><label>What's it for? <span class="req">*</span></label>
           <div class="rc-types two" role="radiogroup">
             <label class="rc-type ${forWhat === "client" ? "active" : ""}"><input type="radio" name="rcFor" value="client" ${forWhat === "client" ? "checked" : ""}><strong>A client</strong><span class="small muted">Materials, plants or services for one client</span></label>
@@ -1776,7 +1782,7 @@
     $$("[data-kind]", body).forEach((b) => (b.onclick = () => {
       readReceiptForm();
       f.kind = b.dataset.kind;
-      if (f.kind === "receipt" && f.paid_with === "account") { f.paid_with = "card"; f.card_name = cards[0] ? cards[0].name : null; f.card_last4 = cards[0] ? cards[0].last4 || null : null; }
+      if (f.kind === "receipt" && f.paid_with === "account") { f.paid_with = ""; f.card_name = null; f.card_last4 = null; }
       renderReceiptForm(body);
     }));
     $("#rcPaid").onchange = () => {
@@ -1795,7 +1801,7 @@
       if (c && c.properties && c.properties.length === 1 && !f.property) f.property = c.properties[0];
       if (c) renderReceiptForm(body);
     };
-    $("#rcFile").onchange = (e) => {
+    const onPick = (e) => {
       const file = e.target.files[0];
       if (!file) return;
       if (file.size > 15 * 1024 * 1024) { toast("That file is over 15 MB. Take a new photo or send a smaller PDF.", true); return; }
@@ -1805,6 +1811,8 @@
       f.previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
       renderReceiptForm(body);
     };
+    $("#rcFile").onchange = onPick;
+    $("#rcCam").onchange = onPick;
     if (hasMic) setupDictation($("#rcMic"), $("#rcNotes"));
     $("#rcSave").onclick = saveReceiptForm;
     $("#rcClear").onclick = () => {
@@ -1834,8 +1842,8 @@
       const c = cards[Number(pv.slice(5))];
       if (c) { f.card_name = c.name || null; f.card_last4 = c.last4 || null; f.otherCard = false; }
       else { f.card_name = null; f.card_last4 = $("#rcCard") ? $("#rcCard").value.trim() : ""; f.otherCard = true; }
-    } else { f.paid_with = pv; f.card_name = null; f.card_last4 = null; f.otherCard = false; }
-    f.reimbursable = $("#rcReimb").checked;
+    } else { f.paid_with = pv || ""; f.card_name = null; f.card_last4 = null; f.otherCard = false; }
+    f.reimbursable = f.paid_with === "personal" ? true : $("#rcReimb").checked;
     const fw = $('input[name="rcFor"]:checked');
     f.forWhat = fw ? fw.value : "";
     if (f.forWhat === "supplies") f.cost_type = "overhead";
@@ -1892,6 +1900,7 @@
     if (!f.forWhat && !f.cost_type) problems.push("Choose a client or Field/Office Supplies.");
     if (f.forWhat === "client" && !f.client_id) problems.push(f.clientTyped ? `No client called "${f.clientTyped}". Pick one from the list.` : "Choose the client.");
     if (f.forWhat === "client" && !f.cost_type) problems.push("Choose Billable or Estimated job.");
+    if (!f.paid_with) problems.push("Pick what it was paid with.");
     if (f.paid_with === "card" && f.card_last4 && !/^\d{4}$/.test(f.card_last4)) problems.push("Card: use the last 4 digits.");
     if (!String(f.notes || "").trim()) problems.push("Add the reason for the purchase.");
     if (problems.length) { err.textContent = problems.join(" "); return; }
@@ -2457,7 +2466,7 @@
       </div>
       <div class="card">
         <h2>Company cards</h2>
-        <p class="small muted">People pick from these under "Paid with" when they send in a receipt. They can also choose Another company card, I paid myself, or (for invoices) Not paid yet.</p>
+        <p class="small muted">People pick from these under "Paid with" when they send in a receipt. They can also choose Another company card, I paid for this - need reimbursement (marked reimbursable), or (for invoices) Not paid yet.</p>
         ${cards.map((c, i) => `<div class="grid4" style="align-items:end"><div class="field" style="grid-column:span 2"><label for="rsCn${i}">Card name</label><input id="rsCn${i}" data-cn="${i}" value="${esc(c.name || "")}" placeholder="Stephanie's card"></div><div class="field"><label for="rsCl${i}">Last 4 digits</label><input id="rsCl${i}" data-cl="${i}" maxlength="4" inputmode="numeric" value="${esc(c.last4 || "")}"></div><div class="field"><button type="button" class="ghost small" data-cx="${i}">Remove</button></div></div>`).join("")}
         <button type="button" class="secondary small" id="rsAddCard">+ Add a card</button>
       </div>
