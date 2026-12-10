@@ -710,7 +710,7 @@
   // =====================================================================
   // Clock in and out (for people with the clock turned on under People)
   // =====================================================================
-  const clockOn = () => !!(state.me && state.me.clock_on);
+  const clockOn = () => !!state.me; // everyone has the clock
   const clockMins = (c, now = Date.now()) => Math.max(0, Math.round(((c.clock_out ? Date.parse(c.clock_out) : now) - Date.parse(c.clock_in)) / 60000));
   const hm = (mins) => `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
   const hms = (c) => { const s = Math.max(0, Math.floor((Date.now() - Date.parse(c.clock_in)) / 1000)); return `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`; };
@@ -745,9 +745,19 @@
           e.target.disabled = true;
           try {
             const row = await S.saveClock({ ...open, clock_out: new Date().toISOString() });
+            // The hours go straight into the form below; the person picks the client, service and description
+            readForm();
+            const f = state.form;
+            if (!f.id) {
+              f.user_id = state.me.id;
+              f.hours = quarterHours(clockMins(row));
+              f.entry_date = localDay(row.clock_in);
+            }
             state.clockJustOut = row;
-            toast(`Clocked out. ${hm(clockMins(row))} this stretch.`);
-            renderClockCard();
+            await renderLog();
+            toast(`Clocked out: ${hm(clockMins(row))}. ${fmtH(quarterHours(clockMins(row)))} hours are filled in below. Pick the client, service and description, then save.`);
+            const c = $("#fClient");
+            if (c) { c.scrollIntoView({ behavior: "smooth", block: "center" }); }
           } catch (err) { e.target.disabled = false; fail(err); }
         };
       } else {
@@ -756,8 +766,9 @@
             <div><p class="eyebrow">Clocked out</p><div class="clock-live">${hm(doneToday)}</div><div class="small muted">Clocked today</div></div>
             <button type="button" class="clock-btn" id="clockIn">Clock in</button>
           </div>
+          <p class="small muted" style="margin:8px 0 0">Clock in when you start a task or get to a property. When you clock out, the hours fill in below for you.</p>
           ${last ? `<div class="clock-last"><span>Last stretch: ${esc(clockTime(last.clock_in))} to ${esc(clockTime(last.clock_out))}, ${hm(clockMins(last))} (${fmtH(quarterHours(clockMins(last)))} h)</span>
-            <button type="button" class="secondary small" id="clockLog">Log this time</button></div>` : ""}`;
+            <button type="button" class="secondary small" id="clockLog">Fill in these hours again</button></div>` : ""}`;
         $("#clockIn").onclick = async (e) => {
           e.target.disabled = true;
           try { await S.clockIn(state.me.id); state.clockJustOut = null; toast("Clocked in."); renderClockCard(); }
@@ -1649,18 +1660,17 @@
       <div class="card">
         <h2>Team</h2>
         <div class="table-wrap"><table>
-          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Clock in/out</th><th>Active</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Active</th><th></th></tr></thead>
           <tbody>${state.profiles.map((p) => `<tr data-id="${esc(p.id)}">
             <td><input class="pName" value="${esc(p.full_name)}" aria-label="Name"></td>
             <td>${esc(p.email)}</td>
             <td><select class="pRole" aria-label="Role" ${p.id === state.me.id ? "disabled" : ""}>${roleOptions(p.role)}</select></td>
             <td><input class="pQB" value="${esc(p.qb_name || "")}" placeholder="e.g. Robbie Stephens" aria-label="QuickBooks name"></td>
-            <td><input type="checkbox" class="pClock" ${p.clock_on ? "checked" : ""} aria-label="Clock in and out"></td>
             <td><input type="checkbox" class="pActive" ${p.active ? "checked" : ""} ${p.id === state.me.id ? "disabled" : ""} aria-label="Active"></td>
             <td><button type="button" class="small" data-save>Save</button></td>
           </tr>`).join("")}</tbody>
         </table></div>
-        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays. <b>Clock in/out</b> adds a Clock in and Clock out button to that person's Log time page and their punches to My time.</p>
+        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays.</p>
       </div>`;
     $("#ivSend").onclick = async () => {
       const full_name = $("#ivName").value.trim(), email = $("#ivEmail").value.trim(), role = $("#ivRole").value;
@@ -1670,11 +1680,10 @@
     $$("[data-save]", el).forEach((b) => (b.onclick = async () => {
       const tr = b.closest("tr");
       const id = tr.dataset.id;
-      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null, clock_on: $(".pClock", tr).checked };
+      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null };
       if (id !== state.me.id) { patch.role = $(".pRole", tr).value; patch.active = $(".pActive", tr).checked; }
       try {
         await S.updateProfile(id, patch);
-        if (id === state.me.id) state.me.clock_on = patch.clock_on;
         toast("Saved.");
       } catch (e) { fail(e); }
     }));
