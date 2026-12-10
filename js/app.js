@@ -1656,7 +1656,7 @@
 
   async function renderReceipts() {
     const el = $("#view-receipts");
-    if (!state.rc) state.rc = { tab: isAdmin() ? "queue" : "send", form: null, queue: { status: "to_review", type: "", userId: "", clientId: "", from: "", to: "", dupsOnly: false }, all: null };
+    if (!state.rc) state.rc = { tab: "send", form: null, queue: { status: "to_review", type: "", userId: "", clientId: "", from: "", to: "", dupsOnly: false }, all: null };
     const rc = state.rc;
     const tabs = [["send", rc.form && rc.form.id ? "Edit receipt" : "Send one in"], ["mine", "My receipts"]];
     if (isAdmin()) tabs.push(["queue", "Review queue"], ["reports", "Reports"], ["settings", "Settings"]);
