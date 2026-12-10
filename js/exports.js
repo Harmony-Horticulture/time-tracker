@@ -177,6 +177,21 @@
     await download(wb, filename);
   }
 
+  // Month tabs follow the Log time form, field for field
+  const formColumns = [
+    { header: "Client", key: "client", width: 28, wrap: true },
+    { header: "Property", key: "property", width: 20, wrap: true },
+    { header: "Date", key: "date", width: 12, numFmt: DATE },
+    { header: "Hours", key: "hours", width: 8, numFmt: HOURS, align: "right" },
+    { header: "Service", key: "service", width: 22, wrap: true },
+    { header: "Description", key: "description", width: 44, wrap: true },
+    { header: "Site minimum ($)", key: "sitemin", width: 11, numFmt: MONEY, align: "right" },
+    { header: "Origination", key: "orig", width: 11 },
+    { header: "Materials", key: "materials", width: 30, wrap: true },
+    { header: "QuickBooks", key: "status", width: 13 },
+  ];
+  const formRow = (e) => ({ ...entryRow(e), orig: e.origination ? "Yes" : "" });
+
   // Yearly time card: one workbook per person per year, a Summary tab and a tab per month
   const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   async function exportYear(entries, { person, year, clock }) {
@@ -201,8 +216,8 @@
       if (i + 1 > lastMonth && !byMonth[i].length) continue; // months that haven't happened yet
       await brandedSheet(wb, used, {
         name: `${MONTHS[i]} ${year}`, title: `${MONTHS[i]} ${year}`, subtitle: person,
-        columns: entryColumns(false), rows: byMonth[i].map(entryRow),
-        totals: { date: "Total", hours: sumHours(byMonth[i]) }, emptyText: "No time logged this month.",
+        columns: formColumns, rows: byMonth[i].map(formRow),
+        totals: { client: "Total", hours: sumHours(byMonth[i]) }, emptyText: "No time logged this month.",
       });
     }
     if (clock && clock.length) {
