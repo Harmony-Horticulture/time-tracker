@@ -97,6 +97,16 @@ It needs one small server function in Supabase, set up once:
 
 Only active admins can use it. The function checks who's asking before it does anything, and the key that can change passwords stays inside Supabase.
 
+## 10. Turn on Receipts (receipts and vendor bills)
+
+The **Receipts** page lets everyone send in a receipt or vendor bill with a photo or PDF, tagged with its client and whether it's Billable, an Estimated job or Overhead. Admins get a review queue, duplicate warnings and reports. Nothing goes to QuickBooks: you key each one in and tick **Entered in QuickBooks**.
+
+1. In Supabase, open **SQL Editor > New query**, paste [`supabase/07_receipts.sql`](../supabase/07_receipts.sql) and click **Run**. It adds the receipts tables, the private **receipts** folder for photos, and the security rules. It's safe to run more than once.
+2. To get an email for every new receipt: go to **Edge Functions > Deploy a new function > Via Editor**, name it `receipt-notify`, paste [`supabase/functions/receipt-notify/index.ts`](../supabase/functions/receipt-notify/index.ts) and click **Deploy**. Leave **Verify JWT** on. It uses the same `GMAIL_APP_PASSWORD` secret as the report app's `send-report` function, so if reports already email clients there's nothing else to add.
+3. In the app, open **Receipts > Email settings** and check the email addresses there. It starts with Krista's sign-in email if her account is an admin.
+
+The email has the details and the photo or PDF attached, warns when it looks like a duplicate, and replying to it goes to the person who sent the receipt in. Nobody is emailed about a receipt they sent in themselves.
+
 ---
 
 ## Put the app on your phone

@@ -68,6 +68,44 @@
   }
 
   const numOrNull = (v) => (v === "" || v == null || isNaN(Number(v)) ? null : Number(v));
+
+  // ---------- receipts and bills ----------
+  const RECEIPT_SELECT = "*, client:clients(name,qb_name,one_off), person:profiles!receipts_user_id_fkey(full_name,email)";
+  function normalizeReceipt(r) {
+    return {
+      ...r,
+      client: undefined, person: undefined,
+      amount: Number(r.amount),
+      client_id: r.client_id == null ? null : Number(r.client_id),
+      client_name: r.client ? r.client.name : "",
+      client_qb_name: r.client ? r.client.qb_name : null,
+      person_name: r.person ? r.person.full_name || r.person.email : "",
+      person_email: r.person ? r.person.email : "",
+      cleared_matches: r.cleared_matches || [],
+    };
+  }
+  // Only the columns people fill in; who sent it and its status are set by the database rules
+  const RECEIPT_FIELDS = ["kind", "vendor", "amount", "purchase_date", "due_date", "paid_with", "card_last4", "ref_number", "cost_type", "client_id", "property", "notes", "photo_path", "photo_name", "photo_type", "photo_hash"];
+  const ADMIN_RECEIPT_FIELDS = ["status", "qb_entered_at", "billed_at", "duplicate_of", "cleared_matches", "admin_note", "user_id"];
+  function receiptRow(r, admin) {
+    const row = {};
+    RECEIPT_FIELDS.concat(admin ? ADMIN_RECEIPT_FIELDS : []).forEach((k) => { if (r[k] !== undefined) row[k] = r[k] === "" ? null : r[k]; });
+    if (row.vendor) row.vendor = String(row.vendor).trim();
+    if (row.amount != null) row.amount = Number(row.amount);
+    if (row.client_id != null) row.client_id = Number(row.client_id);
+    if (row.cost_type === "overhead") { row.client_id = null; }
+    if (row.paid_with && row.paid_with !== "card") row.card_last4 = null;
+    return row;
+  }
+  function validateReceipt(r) {
+    if (!String(r.vendor || "").trim()) throw new Error("Add the vendor.");
+    if (!(Number(r.amount) !== 0 && !isNaN(Number(r.amount)))) throw new Error("Add the amount.");
+    if (!r.purchase_date) throw new Error("Pick the date.");
+    if (!r.cost_type) throw new Error("Choose Billable, Estimated job or Overhead.");
+    if (r.cost_type !== "overhead" && !r.client_id) throw new Error("Choose the client.");
+    if (r.card_last4 && !/^\d{4}$/.test(r.card_last4)) throw new Error("Card: use the last 4 digits.");
+  }
+  const fileExt = (file) => { const m = /\.([a-z0-9]+)$/i.exec(file.name || ""); return m ? m[1].toLowerCase() : file.type === "application/pdf" ? "pdf" : "jpg"; };
   function materialRow(m) {
     return {
       name: m.name, unit: m.unit || "each", price: numOrNull(m.price), cost: numOrNull(m.cost),
@@ -300,6 +338,78 @@
         );
         return rows;
       },
+
+      // ---------- receipts and bills ----------
+      async listReceipts(f = {}) {
+        const rows = await fetchAll(() => {
+          let q = sb.from("receipts").select(RECEIPT_SELECT);
+          if (f.userId) q = q.eq("user_id", f.userId);
+          if (f.clientId) q = q.eq("client_id", f.clientId);
+          if (f.from) q = q.gte("purchase_date", f.from);
+          if (f.to) q = q.lte("purchase_date", f.to);
+          if (f.status) q = q.eq("status", f.status);
+          return q.order("purchase_date", { ascending: false }).order("created_at", { ascending: false });
+        });
+        return rows.map(normalizeReceipt);
+      },
+      // Receipts anyone has sent in that might be this one (see supabase/07_receipts.sql)
+      async receiptCandidates({ amount, purchase_date, ref_number, photo_hash, excludeId }) {
+        return check(await sb.rpc("receipt_candidates", {
+          p_amount: Number(amount), p_date: purchase_date, p_ref: ref_number || null, p_hash: photo_hash || null, p_exclude: excludeId || null,
+        }));
+      },
+      async uploadReceiptFile(file) {
+        const { data } = await sb.auth.getUser();
+        const path = `${data.user.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${fileExt(file)}`;
+        await check(await sb.storage.from("receipts").upload(path, file, { contentType: file.type || undefined, upsert: false }));
+        return path;
+      },
+      async receiptFileUrl(path) {
+        if (!path) return null;
+        const data = await check(await sb.storage.from("receipts").createSignedUrl(path, 600));
+        return data.signedUrl;
+      },
+      async saveReceipt(r, admin) {
+        validateReceipt(r);
+        const row = receiptRow(r, admin);
+        if (r.id) {
+          const data = await check(await sb.from("receipts").update(row).eq("id", r.id).select("id"));
+          if (!data.length) throw new Error("Already entered in QuickBooks, contact an admin");
+          return r.id;
+        }
+        const data = await check(await sb.from("receipts").insert(row).select("id").single());
+        return data.id;
+      },
+      async updateReceipts(ids, patch) {
+        await check(await sb.from("receipts").update(receiptRow(patch, true)).in("id", ids));
+      },
+      async deleteReceipt(r) {
+        const data = await check(await sb.from("receipts").delete().eq("id", r.id).select("id"));
+        if (!data.length) throw new Error("Already entered in QuickBooks, contact an admin");
+        if (r.photo_path) await sb.storage.from("receipts").remove([r.photo_path]);
+      },
+      async receiptHistory(id) {
+        return check(await sb.from("receipt_history").select("*").eq("receipt_id", id).order("changed_at"));
+      },
+      async receiptSettings() {
+        const row = await check(await sb.from("receipt_settings").select("*").eq("id", 1).maybeSingle());
+        return row || { notify_to: [] };
+      },
+      async saveReceiptSettings(s) {
+        await check(await sb.from("receipt_settings").upsert({ id: 1, notify_to: s.notify_to, updated_at: new Date().toISOString() }));
+      },
+      // Emails the new receipt or bill to the people on the Receipts settings (supabase/functions/receipt-notify)
+      async notifyReceipt(id, warnings) {
+        const { data, error } = await sb.functions.invoke("receipt-notify", { body: { receipt_id: id, warnings: warnings || [], app_url: redirectTo() } });
+        if (error) {
+          let msg = error.message;
+          try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) { /* not JSON */ }
+          if (/Failed to send a request|not found|404/i.test(msg)) msg = "The receipt-notify function isn't set up in Supabase yet (see docs/SETUP.md).";
+          throw new Error(msg);
+        }
+        if (data && data.error) throw new Error(data.error);
+        return data;
+      },
     };
   }
 
@@ -346,12 +456,31 @@
           materials: i === 1 && base.materials[3] ? [{ id: 1, material_id: base.materials[3].id, name: base.materials[3].name, quantity: 2, unit: base.materials[3].unit, unit_price: base.materials[3].price, is_new: false }] : [],
         };
       });
-      return { people, invitations: [], clients: JSON.parse(JSON.stringify(base.clients)), materials: JSON.parse(JSON.stringify(base.materials)), serviceTypes, entries, history: [], nextId: 1000 };
+      const out = { people, invitations: [], clients: JSON.parse(JSON.stringify(base.clients)), materials: JSON.parse(JSON.stringify(base.materials)), serviceTypes, entries, history: [], nextId: 1000 };
+      return Object.assign(out, seedReceipts(out));
+    }
+
+    // A few sample receipts, including one sent in twice, so the review queue has something to show
+    function seedReceipts(d) {
+      const day = (n) => { const x = new Date(); x.setDate(x.getDate() - n); return iso(x); };
+      const c = (i) => (d.clients[i] ? d.clients[i].id : null);
+      const at = (n) => new Date(Date.now() - n * 3600000).toISOString();
+      const base = { kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, photo_path: null, photo_name: null, photo_type: null, photo_hash: null,
+        status: "to_review", qb_entered_at: null, qb_entered_by: null, billed_at: null, billed_by: null, duplicate_of: null, cleared_matches: [], admin_note: null };
+      const receipts = [
+        { ...base, id: uid(), user_id: "u-robbie", vendor: "The Home Depot #6512", amount: 84.12, purchase_date: day(3), paid_with: "card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch and stakes for the front beds", created_at: at(70), updated_at: at(70) },
+        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Home Depot", amount: 84.12, purchase_date: day(2), paid_with: "card", card_last4: "1356", cost_type: "billable", client_id: c(3), notes: "Mulch", created_at: at(40), updated_at: at(40) },
+        { ...base, id: uid(), user_id: "u-robbie", vendor: "Armstrong Garden Centers", amount: 212.40, purchase_date: day(6), paid_with: "card", card_last4: "1356", ref_number: "40418", cost_type: "estimated", client_id: c(1), notes: "Fall annuals, inclusive bed bid", status: "entered", qb_entered_at: day(4), qb_entered_by: "u-kasey", created_at: at(140), updated_at: at(96) },
+        { ...base, id: uid(), user_id: "u-stephanie", vendor: "Arco", amount: 61.35, purchase_date: day(1), paid_with: "personal", card_last4: null, cost_type: "overhead", client_id: null, notes: "Truck fuel", created_at: at(20), updated_at: at(20) },
+        { ...base, id: uid(), user_id: "u-kasey", kind: "bill", vendor: "American Tree and Plant Solutions", amount: 450, purchase_date: day(5), due_date: day(-25), paid_with: "account", card_last4: null, ref_number: "1159", cost_type: "billable", client_id: c(8), notes: "Deep root feeding", created_at: at(110), updated_at: at(110) },
+      ];
+      return { receipts, receiptFiles: {}, receiptHistory: [], receiptSettings: { notify_to: ["krista@example.com"] } };
     }
 
     let db;
     try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) { db = null; }
     if (!db) db = seed();
+    if (!db.receipts) Object.assign(db, seedReceipts(db)); // demo data saved before receipts existed
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* ignore */ } };
     save();
     const nextId = () => ++db.nextId;
@@ -366,6 +495,23 @@
       const p = db.people.find((x) => x.id === e.user_id) || {};
       const s = db.serviceTypes.find((x) => x.id === e.service_type_id);
       return normalizeEntry({ ...e, client: c, person: p, service: s || null });
+    }
+    function hydrateReceipt(r) {
+      return normalizeReceipt({ ...r, client: db.clients.find((c) => c.id === r.client_id) || null, person: db.people.find((p) => p.id === r.user_id) || null });
+    }
+    // Same rules the database applies (supabase/07_receipts.sql)
+    function receiptRules(x, old) {
+      const td = iso(new Date());
+      if (x.status === "entered" && !x.qb_entered_at) x.qb_entered_at = td;
+      if (x.status === "entered" && (!old || !old.qb_entered_at)) x.qb_entered_by = currentId;
+      if (x.status !== "entered") { x.qb_entered_at = null; x.qb_entered_by = null; }
+      if (x.billed_at && (!old || !old.billed_at)) x.billed_by = currentId;
+      if (!x.billed_at) x.billed_by = null;
+      if (x.status !== "duplicate") x.duplicate_of = null;
+      if (x.cost_type === "overhead") x.client_id = null;
+    }
+    function logReceipt(id, action, oldData, newData) {
+      db.receiptHistory.push({ id: nextId(), receipt_id: id, changed_by: currentId, changed_at: new Date().toISOString(), action, old_data: oldData, new_data: newData ? JSON.parse(JSON.stringify(newData)) : null });
     }
     function validate(entry) {
       const h = Number(entry.hours);
@@ -602,6 +748,96 @@
       },
       async entryHistory(id) {
         return db.history.filter((h) => h.entry_id === id);
+      },
+
+      // ---------- receipts and bills ----------
+      async listReceipts(f = {}) {
+        let rows = db.receipts.filter((r) => isAdmin() || r.user_id === currentId);
+        if (f.userId) rows = rows.filter((r) => r.user_id === f.userId);
+        if (f.clientId) rows = rows.filter((r) => r.client_id === Number(f.clientId));
+        if (f.from) rows = rows.filter((r) => r.purchase_date >= f.from);
+        if (f.to) rows = rows.filter((r) => r.purchase_date <= f.to);
+        if (f.status) rows = rows.filter((r) => r.status === f.status);
+        rows.sort((a, b) => (b.purchase_date + b.created_at).localeCompare(a.purchase_date + a.created_at));
+        return rows.map(hydrateReceipt);
+      },
+      async receiptCandidates({ amount, purchase_date, ref_number, photo_hash, excludeId }) {
+        const near = (d) => Math.abs((new Date(d) - new Date(purchase_date)) / 86400000) <= 7;
+        const ref = String(ref_number || "").trim().toLowerCase();
+        return db.receipts
+          .filter((r) => r.id !== excludeId && r.status !== "duplicate")
+          .filter((r) => (photo_hash && r.photo_hash === photo_hash) || (ref && String(r.ref_number || "").trim().toLowerCase() === ref) || (Number(r.amount) === Number(amount) && near(r.purchase_date)))
+          .map((r) => { const h = hydrateReceipt(r); return { id: h.id, vendor: h.vendor, amount: h.amount, purchase_date: h.purchase_date, ref_number: h.ref_number, photo_hash: h.photo_hash, card_last4: h.card_last4, status: h.status, sent_by: h.person_name, created_at: h.created_at }; });
+      },
+      async uploadReceiptFile(file) {
+        // Demo: kept in this browser as a small copy
+        const path = `${currentId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const url = await new Promise((resolve, reject) => { const fr = new FileReader(); fr.onload = () => resolve(fr.result); fr.onerror = reject; fr.readAsDataURL(file); });
+        if (url.length > 1500000) { db.receiptFiles[path] = null; save(); return path; } // too big for the demo, keep the receipt without the picture
+        db.receiptFiles[path] = url; save();
+        return path;
+      },
+      async receiptFileUrl(path) {
+        return (path && db.receiptFiles[path]) || null;
+      },
+      async saveReceipt(r, admin) {
+        validateReceipt(r);
+        const row = receiptRow(r, admin && isAdmin());
+        if (r.id) {
+          const x = db.receipts.find((y) => y.id === r.id);
+          if (!x || (!isAdmin() && (x.user_id !== currentId || x.status !== "to_review"))) throw new Error("Already entered in QuickBooks, contact an admin");
+          const old = JSON.parse(JSON.stringify(x));
+          Object.assign(x, row, { updated_at: new Date().toISOString() });
+          receiptRules(x, old);
+          logReceipt(x.id, "update", old, x);
+          save();
+          return x.id;
+        }
+        const x = {
+          id: uid(), user_id: currentId, kind: "receipt", due_date: null, ref_number: null, property: null, notes: null, card_last4: null,
+          photo_path: null, photo_name: null, photo_type: null, photo_hash: null, status: "to_review", qb_entered_at: null, qb_entered_by: null,
+          billed_at: null, billed_by: null, duplicate_of: null, cleared_matches: [], admin_note: null, ...row,
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        };
+        if (!isAdmin()) Object.assign(x, { user_id: currentId, status: "to_review", qb_entered_at: null, billed_at: null });
+        receiptRules(x, null);
+        db.receipts.push(x);
+        logReceipt(x.id, "insert", null, x);
+        save();
+        return x.id;
+      },
+      async updateReceipts(ids, patch) {
+        if (!isAdmin()) throw new Error(friendlyError({ message: "permission denied" }));
+        const row = receiptRow(patch, true);
+        db.receipts.forEach((x) => {
+          if (!ids.includes(x.id)) return;
+          const old = JSON.parse(JSON.stringify(x));
+          Object.assign(x, row, { updated_at: new Date().toISOString() });
+          receiptRules(x, old);
+          logReceipt(x.id, "update", old, x);
+        });
+        save();
+      },
+      async deleteReceipt(r) {
+        const x = db.receipts.find((y) => y.id === r.id);
+        if (!x || (!isAdmin() && (x.user_id !== currentId || x.status !== "to_review"))) throw new Error("Already entered in QuickBooks, contact an admin");
+        db.receipts = db.receipts.filter((y) => y.id !== r.id);
+        if (x.photo_path) delete db.receiptFiles[x.photo_path];
+        logReceipt(x.id, "delete", x, null);
+        save();
+      },
+      async receiptHistory(id) {
+        return db.receiptHistory.filter((h) => h.receipt_id === id);
+      },
+      async receiptSettings() {
+        return { notify_to: db.receiptSettings.notify_to.slice() };
+      },
+      async saveReceiptSettings(s) {
+        if (!isAdmin()) throw new Error(friendlyError({ message: "permission denied" }));
+        db.receiptSettings.notify_to = s.notify_to.slice(); save();
+      },
+      async notifyReceipt() {
+        return { ok: true, demo: true }; // demo mode doesn't send email
       },
     };
   }
