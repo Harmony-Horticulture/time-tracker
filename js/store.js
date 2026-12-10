@@ -528,6 +528,13 @@
       async deleteClock(id) {
         await check(await sb.from("time_clock").delete().eq("id", id));
       },
+      // Clocked time saved as entries (addHours), or set aside as not work time (skipped)
+      async markClockLogged(id, { addHours = 0, skipped } = {}) {
+        const cur = check(await sb.from("time_clock").select("logged_hours, skipped").eq("id", id).single());
+        const patch = { logged_hours: Math.round((Number(cur.logged_hours || 0) + Number(addHours || 0)) * 100) / 100 };
+        if (skipped !== undefined) patch.skipped = !!skipped;
+        return check(await sb.from("time_clock").update(patch).eq("id", id).select().single());
+      },
     };
   }
 
@@ -1063,6 +1070,13 @@
       },
       async deleteClock(id) {
         db.clock = (db.clock || []).filter((x) => x.id !== id); save();
+      },
+      async markClockLogged(id, { addHours = 0, skipped } = {}) {
+        const c = (db.clock || []).find((x) => x.id === id);
+        if (!c) throw new Error("That clock stretch is gone.");
+        c.logged_hours = Math.round((Number(c.logged_hours || 0) + Number(addHours || 0)) * 100) / 100;
+        if (skipped !== undefined) c.skipped = !!skipped;
+        save(); return { ...c };
       },
     };
   }

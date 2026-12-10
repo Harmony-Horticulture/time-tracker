@@ -264,6 +264,7 @@
     $$(".view").forEach((v) => v.classList.toggle("hidden", v.id !== "view-" + view));
     renderNav();
     ({ log: renderLog, mytime: renderMyTime, review: renderReview, check: renderCheck, people: renderPeople, lists: renderLists, receipts: renderReceipts, mileage: renderMileage })[view]();
+    renderClockNag();
     window.scrollTo(0, 0);
   }
 
@@ -560,7 +561,7 @@
   function blankForm() {
     return {
       id: null, user_id: state.me.id, client_id: null, property: "", entry_date: today(), hours: 0,
-      service_type_id: "", description: "", site_minimum_amount: "", origination: false, materials: [],
+      service_type_id: "", description: "", site_minimum_amount: "", origination: false, materials: [], clock_id: null,
     };
   }
   const activeServices = () => state.lists.serviceTypes.filter((s) => s.active);
@@ -593,7 +594,8 @@
         <div><p class="eyebrow">${editing ? "Edit entry" : "New entry"}</p><h1>${editing ? "Edit time" : "Log time"}</h1></div>
       </div>
       ${!editing && clockOn() ? `<div class="card clock-card" id="clockCard"><p class="muted">Loading your clock…</p></div>` : ""}
-      <div class="card">
+      <div class="card${f.clock_id && !editing ? " finishing" : ""}" id="entryCard">
+        ${f.clock_id && !editing ? `<div class="finish-note" id="finishNote"><strong>Finish your clocked time.</strong> ${fmtH(f.hours)} hours are filled in. Pick the client and service, add a description, then tap <strong>Save entry</strong>. Until you save, it isn't logged.</div>` : ""}
         ${editing && forOther ? `<p class="small muted">Editing ${esc(personName(f.user_id))}'s entry. Your change is saved in the entry's history.</p>` : ""}
         ${isAdmin() && !editing ? `
           <div class="field"><label for="fUser">Logging time for</label>
@@ -701,7 +703,7 @@
 
     $("#saveEntry").onclick = saveEntry;
     if (editing) $("#cancelEdit").onclick = () => { state.form = null; go(state.returnView || "mytime"); };
-    else $("#clearForm").onclick = () => { state.form = blankForm(); renderLog(); };
+    else $("#clearForm").onclick = () => { state.form = blankForm(); renderLog(); renderClockNag(); };
 
     if (!editing) renderTodayList();
     if (!editing && clockOn()) renderClockCard();
@@ -752,12 +754,12 @@
               f.user_id = state.me.id;
               f.hours = quarterHours(clockMins(row));
               f.entry_date = localDay(row.clock_in);
+              f.clock_id = row.id;
             }
             state.clockJustOut = row;
             await renderLog();
-            toast(`Clocked out: ${hm(clockMins(row))}. ${fmtH(quarterHours(clockMins(row)))} hours are filled in below. Pick the client, service and description, then save.`);
-            const c = $("#fClient");
-            if (c) { c.scrollIntoView({ behavior: "smooth", block: "center" }); }
+            renderClockNag();
+            finishPrompt(row);
           } catch (err) { e.target.disabled = false; fail(err); }
         };
       } else {
@@ -780,12 +782,71 @@
           f.user_id = state.me.id;
           f.hours = quarterHours(clockMins(last));
           f.entry_date = localDay(last.clock_in);
+          f.clock_id = last.id;
           state.clockJustOut = null;
           renderLog().then(() => { toast("Hours filled in. Pick the client and save."); const c = $("#fClient"); if (c) c.focus(); });
         };
       }
     } catch (e) { box.innerHTML = `<p class="muted">${esc(S.friendlyError(e))}</p>`; }
   }
+
+  // ---------- Clocked time that hasn't been logged yet ----------
+  // Hours still to log from one stretch (nearest quarter hour, less what's already saved as entries)
+  const clockLeft = (c) => (c.clock_out && !c.skipped ? Math.max(0, quarterHours(clockMins(c)) - Number(c.logged_hours || 0)) : 0);
+  const stretchText = (c) => `${niceDate(localDay(c.clock_in))}, ${clockTime(c.clock_in)} to ${clockTime(c.clock_out)}`;
+  async function unloggedStretches(userId) {
+    const rows = await S.listClock({ userId, from: dayStartIso(addDays(today(), -30)) });
+    return rows.filter((c) => clockLeft(c) >= 0.25).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
+  }
+  function logStretch(c) {
+    state.form = Object.assign(blankForm(), { user_id: state.me.id, hours: clockLeft(c), entry_date: localDay(c.clock_in), clock_id: c.id });
+    if (state.view === "log") { renderLog().then(() => { renderClockNag(); focusClient(); }); }
+    else { go("log"); focusClient(); }
+  }
+  function focusClient() {
+    setTimeout(() => { const c = $("#fClient") || $("#entryCard"); if (c) { c.scrollIntoView({ behavior: "smooth", block: "center" }); if (c.focus) c.focus({ preventScroll: true }); } }, 50);
+  }
+  async function skipStretch(c) {
+    if (!(await confirmBox("Not work time?", `${stretchText(c)} won't be logged and this reminder goes away. Use this only for time that shouldn't be on a time entry.`, "It's not work time"))) return;
+    try {
+      await S.markClockLogged(c.id, { skipped: true });
+      if (state.form && state.form.clock_id === c.id) { state.form.clock_id = null; if (state.view === "log") renderLog(); }
+      toast("Reminder cleared.");
+      renderClockNag();
+    } catch (e) { fail(e); }
+  }
+  // The pink bar at the top of every page until each clocked stretch is logged
+  async function renderClockNag() {
+    const box = $("#clockNag");
+    if (!box || !state.me) return;
+    try {
+      const formId = state.view === "log" && state.form && !state.form.id ? state.form.clock_id : null;
+      const rows = (await unloggedStretches(state.me.id)).filter((c) => c.id !== formId);
+      if (!rows.length) { box.className = "clock-nag hidden"; box.innerHTML = ""; return; }
+      box.className = "clock-nag";
+      box.innerHTML = `<div class="nag-head"><strong>${rows.length === 1 ? "You have clocked time that isn't logged yet" : `You have ${rows.length} clocked stretches that aren't logged yet`}</strong>
+          <span class="small">Your hours only count once they're saved as a time entry.</span></div>
+        ${rows.map((c) => `<div class="nag-row"><span>${esc(stretchText(c))} · <strong>${fmtH(clockLeft(c))} h</strong> to log</span>
+          <span class="btn-row"><button type="button" class="small" data-nag-log="${esc(c.id)}">Log it now</button><button type="button" class="ghost small" data-nag-skip="${esc(c.id)}">Not work time</button></span></div>`).join("")}`;
+      $$("[data-nag-log]", box).forEach((b) => (b.onclick = () => logStretch(rows.find((c) => c.id === b.dataset.nagLog))));
+      $$("[data-nag-skip]", box).forEach((b) => (b.onclick = () => skipStretch(rows.find((c) => c.id === b.dataset.nagSkip))));
+    } catch (e) { box.className = "clock-nag hidden"; }
+  }
+  // Right after clocking out: a box that has to be answered
+  function finishPrompt(row) {
+    const hrs = fmtH(quarterHours(clockMins(row)));
+    modal(`<h2>Clocked out: ${esc(hm(clockMins(row)))}</h2>
+      <p><strong>Your hours aren't logged yet.</strong> ${hrs} hours are filled in on Log time. Pick the client and service, add a description of the work, and tap <strong>Save entry</strong>.</p>
+      <p class="small muted">If you leave without saving, a reminder stays at the top of the app until you log it.</p>
+      <div class="btn-row"><button type="button" id="fpGo">Finish my entry</button></div>`, (m, close) => {
+      $("#fpGo", m).onclick = () => { close(); focusClient(); };
+    });
+  }
+  // Warn before closing the app with clocked hours filled in but not saved
+  window.addEventListener("beforeunload", (e) => {
+    const f = state.form;
+    if (f && f.clock_id && !f.id && state.view === "log") { e.preventDefault(); e.returnValue = ""; }
+  });
 
   // Clock history on My time
   async function renderClockHistory(ws, we) {
@@ -805,12 +866,13 @@
         const dayRows = rows.filter((c) => localDay(c.clock_in) === d).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
         if (!dayRows.length) continue;
         html += `<div class="day"><div class="day-head"><h3>${esc(niceDate(d))}</h3><span class="hrs">${hm(dayRows.reduce((m, c) => m + clockMins(c), 0))}</span></div>
-          ${dayRows.map((c) => `<div class="clock-punch"><span>${esc(clockTime(c.clock_in))} to ${c.clock_out ? esc(clockTime(c.clock_out)) : "<strong>now</strong>"}${c.note ? ` <span class="muted">· ${esc(c.note)}</span>` : ""}</span>
+          ${dayRows.map((c) => `<div class="clock-punch"><span>${esc(clockTime(c.clock_in))} to ${c.clock_out ? esc(clockTime(c.clock_out)) : "<strong>now</strong>"}${c.note ? ` <span class="muted">· ${esc(c.note)}</span>` : ""}${clockLeft(c) >= 0.25 ? ` <button type="button" class="nag-chip" data-clklog="${esc(c.id)}">${fmtH(clockLeft(c))} h not logged</button>` : ""}</span>
             <span><span class="hrs">${hm(clockMins(c))}</span> <button type="button" class="ghost small" data-clk="${esc(c.id)}">Edit</button></span></div>`).join("")}</div>`;
       }
       box.innerHTML = html;
       $("#clockAdd").onclick = () => clockModal(null, () => renderClockHistory(ws, we));
-      $$("[data-clk]", box).forEach((b) => { b.onclick = () => clockModal(rows.find((c) => c.id === b.dataset.clk), () => renderClockHistory(ws, we)); });
+      $$("[data-clk]", box).forEach((b) => { b.onclick = () => clockModal(rows.find((c) => c.id === b.dataset.clk), () => { renderClockHistory(ws, we); renderClockNag(); }); });
+      $$("[data-clklog]", box).forEach((b) => { b.onclick = () => logStretch(rows.find((c) => c.id === b.dataset.clklog)); });
     } catch (e) { box.innerHTML = `<p class="muted">${esc(S.friendlyError(e))}</p>`; }
   }
 
@@ -1036,13 +1098,20 @@
         f.materials.filter((m) => m.name).map((m) => ({ ...m, material_id: m.material_id || "", unit_price: m.unit_price == null ? "" : m.unit_price }))
       );
       const wasEditing = !!f.id;
-      toast(wasEditing ? "Changes saved." : "Entry saved.");
+      let left = 0;
+      if (!wasEditing && f.clock_id && f.user_id === state.me.id) {
+        try { const c = await S.markClockLogged(f.clock_id, { addHours: f.hours }); left = clockLeft(c); } catch (e) { /* the entry is saved; the reminder may linger */ }
+      }
+      toast(wasEditing ? "Changes saved." : left >= 0.25 ? `Entry saved. ${fmtH(left)} hours of your clocked time are still to log.` : "Entry saved.");
       if (wasEditing) { state.form = null; go(state.returnView || "mytime"); }
       else {
         // Keep the date and person so the next entry for the same day is quick
         const keep = { entry_date: f.entry_date, user_id: f.user_id };
+        // Clocked time split between clients: the rest stays filled in
+        if (left >= 0.25) Object.assign(keep, { clock_id: f.clock_id, hours: left });
         state.form = Object.assign(blankForm(), keep);
         renderLog();
+        renderClockNag();
       }
     } catch (e) {
       btn.disabled = false;
@@ -1285,6 +1354,24 @@
       go("receipts");
     };
   }
+  // ---------- Clocked but not logged: everyone's clock stretches with hours still to log ----------
+  async function drawUnlogged() {
+    const box = $("#rvUnlogged");
+    if (!box) return;
+    try {
+      const rows = (await S.listClock({ from: dayStartIso(addDays(today(), -30)) })).filter((c) => clockLeft(c) >= 0.25)
+        .sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
+      if (!$("#rvUnlogged")) return;
+      if (!rows.length) { box.classList.add("hidden"); return; }
+      const total = rows.reduce((n, c) => n + clockLeft(c), 0);
+      box.classList.remove("hidden");
+      box.innerHTML = `<h2 style="margin-top:0">Clocked but not logged</h2>
+        <p class="small muted" style="margin-top:0">Clock stretches from the last 30 days with hours nobody has saved as a time entry yet: ${fmtH(total)} hours in all. Each person sees a reminder in the app until they log it or mark it not work time.</p>
+        <div class="table-wrap"><table><thead><tr><th>Person</th><th>When</th><th>Clocked</th><th>Still to log</th></tr></thead><tbody>
+        ${rows.map((c) => `<tr><td>${esc(personName(c.user_id))}</td><td>${esc(stretchText(c))}</td><td>${esc(hm(clockMins(c)))}</td><td><strong>${fmtH(clockLeft(c))} h</strong></td></tr>`).join("")}
+        </tbody></table></div>`;
+    } catch (e) { box.classList.add("hidden"); }
+  }
   async function renderReview() {
     if (!isAdmin()) return;
     const el = $("#view-review");
@@ -1294,6 +1381,7 @@
     el.innerHTML = `
       <div class="page-head"><div><p class="eyebrow">Admin · download reports and the QuickBooks file</p><h1>Time reports</h1></div></div>
       <div class="card" id="rvUnbilled"><h2 style="margin-top:0">Not billed yet</h2><p class="muted">Checking…</p></div>
+      <div class="card hidden" id="rvUnlogged"></div>
       <div class="card">
         <div class="grid4">
           <div class="field"><label for="rvFrom">From</label><input type="date" id="rvFrom" value="${esc(r.from)}"></div>
@@ -1326,6 +1414,7 @@
 
     const reload = () => { renderReview(); };
     drawUnbilled();
+    drawUnlogged();
     $("#rvFrom").onchange = (e) => { r.from = e.target.value; reload(); };
     $("#rvTo").onchange = (e) => { r.to = e.target.value; reload(); };
     $("#rvPerson").onchange = (e) => { r.userId = e.target.value; reload(); };
