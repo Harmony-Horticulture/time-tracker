@@ -200,6 +200,9 @@ td.num, th.num { text-align: right; }
 
 /* Receipts */
 .modal.wide { max-width: 860px; }
+.sr-file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.rc-pick { margin-top: 4px; }
+.rc-pick .btn { cursor: pointer; }
 .rc-preview { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
 .rc-preview img { max-height: 120px; max-width: 120px; border-radius: 6px; border: 1px solid var(--line); object-fit: cover; }
 .rc-types { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
@@ -215,7 +218,7 @@ td.num, th.num { text-align: right; }
 .rc-flag { margin-top: 12px; padding: 10px 12px; border-left: 4px solid var(--pink); background: #FDE7F1; border-radius: 6px; font-size: 0.9rem; }
 .rc-flag-row { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; border-top: 1px solid rgba(0,0,0,0.06); padding-top: 8px; margin-top: 8px; }
 a.btn { display: inline-block; text-decoration: none; padding: 10px 16px; border-radius: 8px; font-weight: 600; }
-a.btn.secondary { background: var(--white); color: var(--text); border: 1px solid #C9C9C9; }
+a.btn.secondary, label.btn.secondary { background: var(--white); color: var(--text); border: 1px solid #C9C9C9; }
 
 /* Clock in and out */
 .clock-card { border-left: 4px solid var(--leaf); }
