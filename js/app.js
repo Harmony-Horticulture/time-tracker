@@ -329,6 +329,7 @@
       <div class="page-head">
         <div><p class="eyebrow">${editing ? "Edit entry" : "New entry"}</p><h1>${editing ? "Edit time" : "Log time"}</h1></div>
       </div>
+      ${!editing && clockOn() ? `<div class="card clock-card" id="clockCard"><p class="muted">Loading your clock…</p></div>` : ""}
       <div class="card">
         ${editing && forOther ? `<p class="small muted">Editing ${esc(personName(f.user_id))}'s entry. Your change is saved in the entry's history.</p>` : ""}
         ${isAdmin() && !editing ? `
@@ -436,6 +437,138 @@
     else $("#clearForm").onclick = () => { state.form = blankForm(); renderLog(); };
 
     if (!editing) renderTodayList();
+    if (!editing && clockOn()) renderClockCard();
+  }
+
+  // =====================================================================
+  // Clock in and out (for people with the clock turned on under People)
+  // =====================================================================
+  const clockOn = () => !!(state.me && state.me.clock_on);
+  const clockMins = (c, now = Date.now()) => Math.max(0, Math.round(((c.clock_out ? Date.parse(c.clock_out) : now) - Date.parse(c.clock_in)) / 60000));
+  const hm = (mins) => `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
+  const clockTime = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const localDay = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  const dayStartIso = (ymd) => new Date(`${ymd}T00:00:00`).toISOString();
+  // Hours for a time entry: nearest quarter hour, at least 0.25
+  const quarterHours = (mins) => Math.min(24, Math.max(0.25, Math.round(mins / 15) / 4));
+
+  async function renderClockCard() {
+    const box = $("#clockCard");
+    if (!box) return;
+    clearInterval(state.clockTimer);
+    try {
+      const [open, todayRows] = await Promise.all([S.openClock(state.me.id), S.listClock({ userId: state.me.id, from: dayStartIso(today()) })]);
+      if (!$("#clockCard")) return;
+      const doneToday = todayRows.filter((c) => c.clock_out).reduce((m, c) => m + clockMins(c), 0);
+      const last = state.clockJustOut;
+      if (open) {
+        box.innerHTML = `
+          <div class="clock-row">
+            <div><p class="eyebrow">Clocked in</p><div class="clock-live" id="clockLive">${hm(clockMins(open))}</div>
+              <div class="small muted">Since ${esc(clockTime(open.clock_in))}${localDay(open.clock_in) !== today() ? ` on ${esc(niceDate(localDay(open.clock_in)))}` : ""} · Today so far <span id="clockToday">${hm(doneToday + clockMins(open))}</span></div></div>
+            <button type="button" class="clock-btn out" id="clockOut">Clock out</button>
+          </div>`;
+        state.clockTimer = setInterval(() => {
+          if (!$("#clockLive")) return clearInterval(state.clockTimer);
+          $("#clockLive").textContent = hm(clockMins(open));
+          $("#clockToday").textContent = hm(doneToday + clockMins(open));
+        }, 20000);
+        $("#clockOut").onclick = async (e) => {
+          e.target.disabled = true;
+          try {
+            const row = await S.saveClock({ ...open, clock_out: new Date().toISOString() });
+            state.clockJustOut = row;
+            toast(`Clocked out. ${hm(clockMins(row))} this stretch.`);
+            renderClockCard();
+          } catch (err) { e.target.disabled = false; fail(err); }
+        };
+      } else {
+        box.innerHTML = `
+          <div class="clock-row">
+            <div><p class="eyebrow">Clocked out</p><div class="clock-live">${hm(doneToday)}</div><div class="small muted">Clocked today</div></div>
+            <button type="button" class="clock-btn" id="clockIn">Clock in</button>
+          </div>
+          ${last ? `<div class="clock-last"><span>Last stretch: ${esc(clockTime(last.clock_in))} to ${esc(clockTime(last.clock_out))}, ${hm(clockMins(last))} (${fmtH(quarterHours(clockMins(last)))} h)</span>
+            <button type="button" class="secondary small" id="clockLog">Log this time</button></div>` : ""}`;
+        $("#clockIn").onclick = async (e) => {
+          e.target.disabled = true;
+          try { await S.clockIn(state.me.id); state.clockJustOut = null; toast("Clocked in."); renderClockCard(); }
+          catch (err) { e.target.disabled = false; fail(err); }
+        };
+        if (last) $("#clockLog").onclick = () => {
+          readForm();
+          const f = state.form;
+          f.user_id = state.me.id;
+          f.hours = quarterHours(clockMins(last));
+          f.entry_date = localDay(last.clock_in);
+          state.clockJustOut = null;
+          renderLog().then(() => { toast("Hours filled in. Pick the client and save."); const c = $("#fClient"); if (c) c.focus(); });
+        };
+      }
+    } catch (e) { box.innerHTML = `<p class="muted">${esc(S.friendlyError(e))}</p>`; }
+  }
+
+  // Clock history on My time
+  async function renderClockHistory(ws, we) {
+    const box = $("#clockHist");
+    if (!box) return;
+    try {
+      const rows = await S.listClock({ userId: state.me.id, from: dayStartIso(ws), to: dayStartIso(addDays(we, 1)) });
+      if (!$("#clockHist")) return;
+      const total = rows.reduce((m, c) => m + clockMins(c), 0);
+      const todayM = rows.filter((c) => localDay(c.clock_in) === today()).reduce((m, c) => m + clockMins(c), 0);
+      let html = `<div class="clock-head"><div><h2>Clock in and out</h2>
+          <div class="small muted">Today ${hm(todayM)} · This week ${hm(total)}</div></div>
+          <button type="button" class="secondary small" id="clockAdd">Add a missed punch</button></div>`;
+      if (!rows.length) html += `<p class="muted">No clock punches this week.</p>`;
+      for (let i = 0; i < 7; i++) {
+        const d = addDays(ws, i);
+        const dayRows = rows.filter((c) => localDay(c.clock_in) === d).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
+        if (!dayRows.length) continue;
+        html += `<div class="day"><div class="day-head"><h3>${esc(niceDate(d))}</h3><span class="hrs">${hm(dayRows.reduce((m, c) => m + clockMins(c), 0))}</span></div>
+          ${dayRows.map((c) => `<div class="clock-punch"><span>${esc(clockTime(c.clock_in))} to ${c.clock_out ? esc(clockTime(c.clock_out)) : "<strong>now</strong>"}${c.note ? ` <span class="muted">· ${esc(c.note)}</span>` : ""}</span>
+            <span><span class="hrs">${hm(clockMins(c))}</span> <button type="button" class="ghost small" data-clk="${esc(c.id)}">Edit</button></span></div>`).join("")}</div>`;
+      }
+      box.innerHTML = html;
+      $("#clockAdd").onclick = () => clockModal(null, () => renderClockHistory(ws, we));
+      $$("[data-clk]", box).forEach((b) => { b.onclick = () => clockModal(rows.find((c) => c.id === b.dataset.clk), () => renderClockHistory(ws, we)); });
+    } catch (e) { box.innerHTML = `<p class="muted">${esc(S.friendlyError(e))}</p>`; }
+  }
+
+  function clockModal(c, after) {
+    const hhmm = (iso) => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+    const isNew = !c;
+    const day = c ? localDay(c.clock_in) : today();
+    modal(`<h2>${isNew ? "Add a missed punch" : "Fix a punch"}</h2>
+      <div class="grid4">
+        <div class="field"><label for="ckDay">Date</label><input type="date" id="ckDay" value="${esc(day)}"></div>
+        <div class="field"><label for="ckIn">Clock in</label><input type="time" id="ckIn" value="${c ? hhmm(c.clock_in) : ""}"></div>
+        <div class="field"><label for="ckOut">Clock out</label><input type="time" id="ckOut" value="${c && c.clock_out ? hhmm(c.clock_out) : ""}"></div>
+      </div>
+      <div class="field"><label for="ckNote">Note (optional)</label><input id="ckNote" maxlength="200" value="${esc(c && c.note ? c.note : "")}" placeholder="For example, forgot to clock out"></div>
+      <p class="small muted">Leave Clock out empty to stay clocked in. If you clocked out after midnight, the out time counts on the next day.</p>
+      <p class="error-text" id="ckErr"></p>
+      <div class="btn-row" style="justify-content:space-between">
+        ${isNew ? "<span></span>" : `<button type="button" class="ghost" id="ckDel">Delete</button>`}
+        <span class="btn-row"><button type="button" class="secondary" id="ckCancel">Cancel</button><button type="button" id="ckSave">Save</button></span>
+      </div>`, (m, close) => {
+      $("#ckCancel", m).onclick = close;
+      $("#ckSave", m).onclick = async () => {
+        const d = $("#ckDay", m).value, tin = $("#ckIn", m).value, tout = $("#ckOut", m).value;
+        if (!d || !tin) { $("#ckErr", m).textContent = "Please enter the date and the clock in time."; return; }
+        const inIso = new Date(`${d}T${tin}:00`).toISOString();
+        let outIso = null;
+        if (tout) { let o = new Date(`${d}T${tout}:00`); if (o <= new Date(inIso)) o = new Date(o.getTime() + 86400000); outIso = o.toISOString(); }
+        try {
+          await S.saveClock({ id: c ? c.id : null, user_id: state.me.id, clock_in: inIso, clock_out: outIso, note: $("#ckNote", m).value.trim() });
+          close(); toast("Saved."); after();
+        } catch (e) { $("#ckErr", m).textContent = S.friendlyError(e); }
+      };
+      if (!isNew) $("#ckDel", m).onclick = async () => {
+        if (!(await confirmBox("Delete this punch?", "It comes off your clock history.", "Delete"))) return;
+        try { await S.deleteClock(c.id); toast("Deleted."); after(); } catch (e) { fail(e); }
+      };
+    });
   }
 
   function validateHours(show) {
@@ -700,6 +833,7 @@
       </div>
       <div class="stat-row" id="weekStats"></div>
       <div class="card" id="weekDays"><p class="muted">Loading…</p></div>
+      ${clockOn() ? `<div class="card" id="clockHist"><p class="muted">Loading…</p></div>` : ""}
       <div class="card">
         <h2>Download my time</h2>
         <div class="grid4">
@@ -711,6 +845,7 @@
     $("#wkPrev").onclick = () => { state.weekStart = addDays(ws, -7); renderMyTime(); };
     $("#wkNext").onclick = () => { state.weekStart = addDays(ws, 7); renderMyTime(); };
     $("#wkThis").onclick = () => { state.weekStart = mondayOf(today()); renderMyTime(); };
+    if (clockOn()) renderClockHistory(ws, we);
     $("#myDownload").onclick = async () => {
       const from = $("#myFrom").value, to = $("#myTo").value;
       try {
@@ -1122,17 +1257,18 @@
       <div class="card">
         <h2>Team</h2>
         <div class="table-wrap"><table>
-          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Active</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Clock in/out</th><th>Active</th><th></th></tr></thead>
           <tbody>${state.profiles.map((p) => `<tr data-id="${esc(p.id)}">
             <td><input class="pName" value="${esc(p.full_name)}" aria-label="Name"></td>
             <td>${esc(p.email)}</td>
             <td><select class="pRole" aria-label="Role" ${p.id === state.me.id ? "disabled" : ""}>${roleOptions(p.role)}</select></td>
             <td><input class="pQB" value="${esc(p.qb_name || "")}" placeholder="e.g. Robbie Stephens" aria-label="QuickBooks name"></td>
+            <td><input type="checkbox" class="pClock" ${p.clock_on ? "checked" : ""} aria-label="Clock in and out"></td>
             <td><input type="checkbox" class="pActive" ${p.active ? "checked" : ""} ${p.id === state.me.id ? "disabled" : ""} aria-label="Active"></td>
             <td><button type="button" class="small" data-save>Save</button></td>
           </tr>`).join("")}</tbody>
         </table></div>
-        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays.</p>
+        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays. <b>Clock in/out</b> adds a Clock in and Clock out button to that person's Log time page and their punches to My time.</p>
       </div>`;
     $("#ivSend").onclick = async () => {
       const full_name = $("#ivName").value.trim(), email = $("#ivEmail").value.trim(), role = $("#ivRole").value;
@@ -1142,9 +1278,13 @@
     $$("[data-save]", el).forEach((b) => (b.onclick = async () => {
       const tr = b.closest("tr");
       const id = tr.dataset.id;
-      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null };
+      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null, clock_on: $(".pClock", tr).checked };
       if (id !== state.me.id) { patch.role = $(".pRole", tr).value; patch.active = $(".pActive", tr).checked; }
-      try { await S.updateProfile(id, patch); toast("Saved."); } catch (e) { fail(e); }
+      try {
+        await S.updateProfile(id, patch);
+        if (id === state.me.id) state.me.clock_on = patch.clock_on;
+        toast("Saved.");
+      } catch (e) { fail(e); }
     }));
     $$("[data-reset]", el).forEach((b) => (b.onclick = async () => {
       const p = state.profiles.find((x) => x.id === b.closest("tr").dataset.id);
