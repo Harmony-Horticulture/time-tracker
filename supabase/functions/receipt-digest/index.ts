@@ -1,8 +1,9 @@
 // =====================================================================
 // receipt-digest: the morning summary. Emails everyone on Receipts >
 // Settings a list of every receipt and invoice sent in the day before
-// (Arizona time), with each photo or PDF attached, the details laid out to
-// copy into QuickBooks, and a Mark complete button for each one.
+// (Arizona time), with each photo shown beside its details (and every photo
+// or PDF also attached), the details laid out to copy into QuickBooks, and a
+// Mark complete button for each one.
 //
 // Runs every day at 7 AM Arizona time from a Supabase cron job (see
 // supabase/07_receipts.sql and docs/SETUP.md). No email on a day when
@@ -98,24 +99,41 @@ Deno.serve(async (req) => {
     let appUrl = Deno.env.get("TIME_TRACKER_URL") || "https://harmony-horticulture.github.io/time-tracker/";
     if (!appUrl.endsWith("/")) appUrl += "/";
 
-    // Attach the photos and PDFs, up to about 20 MB in all (Gmail's limit is 25 MB)
-    const attachments: { filename: string; content: Uint8Array; contentType?: string }[] = [];
+    // Attach the photos and PDFs, up to about 20 MB in all (Gmail's limit is 25 MB).
+    // Photos are also shown in the email itself, beside their details, so each
+    // one can be checked against the gray box without opening the attachment.
+    const attachments: { filename: string; content: Uint8Array; contentType?: string; cid?: string; contentDisposition?: "inline" | "attachment" }[] = [];
     let attachedBytes = 0;
-    const notAttached = new Set<string>();
-    const sameFileAs = new Map<string, number>(); // parts of a split receipt share one photo: attach it once
+    const LIMIT = 20 * 1024 * 1024;
+    // One entry per file: parts of a split receipt share one photo, so it is attached and shown once
+    type FileInfo = { no: number; attached: boolean; cid?: string; url?: string; pdf: boolean };
+    const files = new Map<string, FileInfo>();
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (!r.photo_path) continue;
-      if (sameFileAs.has(r.photo_path)) continue;
-      sameFileAs.set(r.photo_path, i);
+      if (!r.photo_path || files.has(r.photo_path)) continue;
+      const ext = ((r.photo_path.match(/\.([a-z0-9]+)$/i) || [])[1] || "jpg").toLowerCase();
+      const info: FileInfo = { no: i, attached: false, pdf: r.photo_type === "application/pdf" || ext === "pdf" };
+      files.set(r.photo_path, info);
+      // A link to the full-size file, good for 30 days
+      const { data: signed } = await sb.storage.from("receipts").createSignedUrl(r.photo_path, 30 * 86400);
+      if (signed?.signedUrl) info.url = signed.signedUrl;
       const { data: file } = await sb.storage.from("receipts").download(r.photo_path);
-      if (!file || attachedBytes + file.size > 20 * 1024 * 1024) { notAttached.add(r.id); continue; }
+      if (!file || attachedBytes + file.size > LIMIT) continue;
+      const content = new Uint8Array(await file.arrayBuffer());
+      const type = r.photo_type || file.type || undefined;
       attachedBytes += file.size;
-      const ext = (r.photo_path.match(/\.([a-z0-9]+)$/i) || [])[1] || "jpg";
+      info.attached = true;
       attachments.push({
         filename: `${String(i + 1).padStart(2, "0")} ${r.vendor} ${r.purchase_date} ${Math.abs(Number(r.amount)).toFixed(2)}.${ext}`.replace(/[\\/:*?"<>|]/g, "-"),
-        content: new Uint8Array(await file.arrayBuffer()), contentType: r.photo_type || file.type || undefined,
+        content, contentType: type,
       });
+      // Show it in the email too, if it's a picture email programs can display and there's room
+      const showable = /^image\/(jpeg|png|gif|webp)$/.test(String(type || "")) || (!type && /^(jpe?g|png|gif|webp)$/.test(ext));
+      if (showable && attachedBytes + file.size <= LIMIT) {
+        attachedBytes += file.size;
+        info.cid = `receipt-${i + 1}@harmony`;
+        attachments.push({ filename: `photo-${String(i + 1).padStart(2, "0")}.${ext}`, content, contentType: type, cid: info.cid, contentDisposition: "inline" });
+      }
     }
 
     const total = rows.reduce((s: number, r: { amount: number }) => s + Number(r.amount), 0);
@@ -136,15 +154,30 @@ Deno.serve(async (req) => {
         ...(r.invoice_note ? [["For invoicing", r.invoice_note] as [string, string]] : []),
       ];
       const dups = dupesOf(r);
-      const fileNo = r.photo_path && sameFileAs.has(r.photo_path) ? sameFileAs.get(r.photo_path)! : i;
-      const file = !r.photo_path ? "No photo or file was added." : notAttached.has(rows[fileNo].id) ? "Too large to attach. Open it in the app." : `Attached: file ${String(fileNo + 1).padStart(2, "0")}.`;
+      const f = r.photo_path ? files.get(r.photo_path) : undefined;
+      const no = f ? String(f.no + 1).padStart(2, "0") : "";
+      const note = !f ? "" : !f.attached ? "Too large to attach. Use the link or open it in the app." : `Also attached as file ${no}${f.no !== i ? " (the same photo as the other part of this split receipt)" : ""}.`;
+      const open = f?.url ? `<a href="${esc(f.url)}" style="color:#009344;font-weight:600;">${f.pdf ? "Open the PDF" : "Open full size"}</a>` : "";
+      // The photo, or a PDF tile, beside the details
+      const side = !f
+        ? `<div style="border:1px dashed #C9C9C9;border-radius:6px;padding:28px 12px;text-align:center;font-size:12px;color:#595959;">No photo or file was added</div>`
+        : f.cid
+        ? `<a href="${esc(f.url || appUrl + "#receipt=" + r.id)}" style="text-decoration:none;"><img src="cid:${esc(f.cid)}" width="224" alt="Photo of the ${esc(r.vendor)} ${r.kind === "bill" ? "invoice" : "receipt"}" style="display:block;width:100%;max-width:224px;height:auto;border:1px solid #E2E2E2;border-radius:6px;"></a>`
+        : `<div style="border:1px solid #E2E2E2;border-radius:6px;background:#F7F7F5;padding:22px 12px;text-align:center;"><div style="font-size:22px;font-weight:700;letter-spacing:2px;color:#5F351B;">${f.pdf ? "PDF" : "FILE"}</div><div style="margin-top:4px;font-size:12px;color:#595959;">${f.pdf ? "PDFs can't show inside an email." : "This kind of photo can't show inside an email."}</div></div>`;
+      const sideNote = [open, esc(note)].filter(Boolean).join("<br>");
       return `
   <tr><td style="padding:18px 28px 6px;border-top:1px solid #E2E2E2;">
     <p style="margin:0 0 4px;color:#F065A5;font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;">${String(i + 1).padStart(2, "0")} · ${r.kind === "bill" ? "Invoice" : "Receipt"}${r.reimbursable ? " · Reimbursable" : ""} · sent in by ${esc(who)}, ${esc(azTime(r.created_at))}</p>
     <h2 style="margin:0 0 10px;color:#5F351B;font-size:18px;font-weight:400;">${esc(r.vendor)} · ${esc(money(Number(r.amount)))}</h2>
     ${dups.length ? `<div style="margin:0 0 10px;padding:8px 12px;border-left:4px solid #F065A5;background:#FDE7F1;font-size:13px;"><strong>Possible duplicate</strong> of ${dups.slice(0, 3).map((o: any) => `${esc(o.vendor)} ${esc(money(Number(o.amount)))} on ${esc(usDate(o.purchase_date))} (${esc(o.person?.full_name || "")})`).join("; ")}</div>` : ""}
-    <div style="font-family:Consolas,Menlo,monospace;font-size:13px;line-height:1.6;background:#F7F7F5;border:1px solid #E2E2E2;border-radius:6px;padding:10px 12px;white-space:pre-wrap;">${lines.map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>")}</div>
-    <p style="margin:8px 0 0;font-size:12px;color:#595959;">${esc(file)}</p>
+    <!--[if mso]><table role="presentation" width="584" cellpadding="0" cellspacing="0"><tr><td width="344" valign="top"><![endif]-->
+    <div style="display:inline-block;vertical-align:top;width:100%;max-width:344px;margin:0 12px 10px 0;">
+      <div style="font-family:Consolas,Menlo,monospace;font-size:13px;line-height:1.6;background:#F7F7F5;border:1px solid #E2E2E2;border-radius:6px;padding:10px 12px;white-space:pre-wrap;word-break:break-word;">${lines.map(([k, v]) => `${esc(k)}: ${esc(v)}`).join("<br>")}</div>
+    </div><!--[if mso]></td><td width="16"></td><td width="224" valign="top"><![endif]--><div style="display:inline-block;vertical-align:top;width:100%;max-width:224px;margin:0 0 10px;">
+      ${side}
+      ${sideNote ? `<p style="margin:6px 0 0;font-size:12px;line-height:1.5;color:#595959;">${sideNote}</p>` : ""}
+    </div>
+    <!--[if mso]></td></tr></table><![endif]-->
     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:12px 0 8px;"><tr>
       ${r.status === "entered" ? `<td style="font-size:13px;color:#006B31;font-weight:700;padding-right:12px;">Already marked complete</td>` : `<td style="background:#009344;border-radius:6px;"><a href="${esc(appUrl)}#receipt=${r.id}&complete=1" style="display:inline-block;padding:9px 16px;color:#FFFFFF;font-weight:700;font-size:13px;text-decoration:none;">Mark complete</a></td><td style="width:10px"></td>`}
       <td style="border:1px solid #C9C9C9;border-radius:6px;"><a href="${esc(appUrl)}#receipt=${r.id}" style="display:inline-block;padding:8px 14px;color:#1A1A1A;font-weight:600;font-size:13px;text-decoration:none;">Open in the app</a></td>
@@ -161,13 +194,13 @@ Deno.serve(async (req) => {
   <tr><td style="padding:26px 28px 14px;">
     <p style="margin:0 0 6px;color:#F065A5;font-size:12px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;">Morning summary</p>
     <h1 style="margin:0 0 12px;color:#5F351B;font-size:22px;font-weight:300;letter-spacing:1px;text-transform:uppercase;">Receipts sent in ${esc(longDate(day))}</h1>
-    <p style="margin:0;font-size:14px;line-height:1.55;">${rows.length} ${rows.length === 1 ? "receipt or invoice" : "receipts and invoices"}, ${esc(money(total))} in all${reimb.length ? `, ${reimb.length} reimbursable` : ""}. Each photo or PDF is attached and numbered to match the list. Copy the gray box into QuickBooks, then tap <strong>Mark complete</strong>.</p>
+    <p style="margin:0;font-size:14px;line-height:1.55;">${rows.length} ${rows.length === 1 ? "receipt or invoice" : "receipts and invoices"}, ${esc(money(total))} in all${reimb.length ? `, ${reimb.length} reimbursable` : ""}. Each photo is shown beside its details so you can check them against each other, and every photo or PDF is also attached, numbered to match the list. Copy the gray box into QuickBooks, then tap <strong>Mark complete</strong>.</p>
   </td></tr>
   ${rows.map(block).join("")}
   <tr><td style="padding:16px 28px 22px;"><div style="border-top:2px solid #8AC641;padding-top:10px;font-size:11px;color:#595959;">Harmony Horticulture · Time Tracker · Nothing has gone to QuickBooks. <a href="${esc(appUrl)}#receipts" style="color:#009344;">Open the review queue</a></div></td></tr>
 </table></td></tr></table></body></html>`;
     // deno-lint-ignore no-explicit-any
-    const text = `Receipts sent in ${longDate(day)}: ${rows.length}, ${money(total)}\n\n` + rows.map((r: any, i: number) => `${String(i + 1).padStart(2, "0")}. ${r.vendor} ${money(Number(r.amount))} on ${usDate(r.purchase_date)}, ${paidText(r)}, ${r.cost_type === "overhead" ? "Field/Office Supplies" : r.client?.name}. ${r.notes || ""}\nMark complete: ${appUrl}#receipt=${r.id}&complete=1`).join("\n\n");
+    const text = `Receipts sent in ${longDate(day)}: ${rows.length}, ${money(total)}\n\n` + rows.map((r: any, i: number) => `${String(i + 1).padStart(2, "0")}. ${r.vendor} ${money(Number(r.amount))} on ${usDate(r.purchase_date)}, ${paidText(r)}, ${r.cost_type === "overhead" ? "Field/Office Supplies" : r.client?.name}. ${r.notes || ""}${r.photo_path && files.get(r.photo_path)?.url ? `\nPhoto or PDF: ${files.get(r.photo_path)!.url}` : ""}\nMark complete: ${appUrl}#receipt=${r.id}&complete=1`).join("\n\n");
 
     const pass = (Deno.env.get("GMAIL_APP_PASSWORD") || "").replace(/\s+/g, "");
     if (!pass) return json({ error: "GMAIL_APP_PASSWORD isn't set" }, 500);
@@ -175,7 +208,7 @@ Deno.serve(async (req) => {
     const mailer = nodemailer.createTransport({ host: "smtp.gmail.com", port: 465, secure: true, auth: { user: mailbox, pass } });
     await mailer.sendMail({ from: { name: "Harmony Horticulture Receipts", address: mailbox }, to, subject, html, text, attachments });
     await sb.from("receipt_settings").update({ digest_last: day }).eq("id", 1);
-    return json({ ok: true, sent: true, day, count: rows.length, attached: attachments.length });
+    return json({ ok: true, sent: true, day, count: rows.length, attached: attachments.filter((a) => !a.cid).length, shown: attachments.filter((a) => a.cid).length });
   } catch (e) {
     console.error(e);
     return json({ error: "Something went wrong sending the morning summary." }, 500);
