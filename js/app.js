@@ -228,16 +228,16 @@
   };
   // "Build a report" opens the separate report-building app, for every role
   const reportUrl = () => (window.HH_CONFIG && window.HH_CONFIG.REPORT_BUILDER_URL) || "https://harmony-horticulture.github.io/report-builder/";
-  const reportLink = (cls, inner) => `<a class="${cls}" href="${esc(reportUrl())}" target="_blank" rel="noopener">${inner}</a>`;
+  const reportLink = (cls, inner) => `<a class="${cls}" href="${esc(reportUrl())}">${inner}</a>`;
   // "SOPs" opens the SOP library, which lives in the report-building app (same login), for every role
   const sopsUrl = () => reportUrl().replace(/\/?$/, "/") + "sops.html";
-  const sopsLink = (cls, inner) => `<a class="${cls}" href="${esc(sopsUrl())}" target="_blank" rel="noopener">${inner}</a>`;
+  const sopsLink = (cls, inner) => `<a class="${cls}" href="${esc(sopsUrl())}">${inner}</a>`;
   // "All apps" opens the home page that links to every app the person's role can use (it lives in the report-building app, same login)
   const homeUrl = () => reportUrl().replace(/\/?$/, "/") + "home.html";
   const homeLink = (cls, inner) => `<a class="${cls}" href="${esc(homeUrl())}">${inner}</a>`;
   // "Leads" opens the Harmony Leads board, for admins (the database keeps leads to admins too)
   const leadsUrl = () => reportUrl().replace(/\/?$/, "/") + "leads-app/";
-  const leadsLink = (cls, inner) => `<a class="${cls}" href="${esc(leadsUrl())}" target="_blank" rel="noopener">${inner}</a>`;
+  const leadsLink = (cls, inner) => `<a class="${cls}" href="${esc(leadsUrl())}">${inner}</a>`;
   function navItems() {
     const items = [
       { id: "log", label: "Log time" },
