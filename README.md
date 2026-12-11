@@ -37,8 +37,8 @@ A simple web app for logging billable time and materials, for consultants on the
 - **Receipts reports** (branded Excel): **Reimbursable** (by person, any date range), **Unbilled client costs** (by client), **Likely duplicates** (pairs side by side) and a **Monthly list by card** to check against the card statement. **Settings** holds who gets the emails, which emails, and the company cards
 - **Everyone's mileage:** set the rate per mile (the federal IRS business rate, 72.5¢ for 2026), filter by dates, person and paid or not, see totals per person, download a branded Excel file (summary plus every trip) and **Mark paid**. A paid trip is locked for the person who logged it
 - Invite people and set their role, QuickBooks name and active status
-- Manage clients (QuickBooks full names, properties, one-off or recurring), materials (units, prices, retire), services (QuickBooks Product/Service, who it's for, billable or not), and review new materials people typed in
-- Update clients and services from QuickBooks export files, and materials from the Materials Price List
+- Manage clients (QuickBooks full names, contact name, email, phone, bill and ship addresses, properties, one-off or recurring), vendors (company, contact, email, phone, address, account number, 1099, notes), materials (units, prices, retire), services (QuickBooks Product/Service, who it's for, billable or not), and review new materials people typed in
+- Update clients (with their contact details), vendors and services from QuickBooks export files, and materials from the Materials Price List
 
 All Excel files use the official logo, the four brand colors and Montserrat.
 
@@ -71,6 +71,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/09_admin_time.sql` | An "Admin - Name" client for each person, and the Admin - Harmony / Admin - Client services |
 | `supabase/10_mileage.sql` | Mileage log: trips, the rate per mile, and paid trips locked |
 | `supabase/11_receipt_splits.sql` | Split receipts between clients, and the note for invoicing |
+| `supabase/13_quickbooks_contacts_and_vendors.sql` | Client email, phone, contact and addresses from QuickBooks, and the Vendors list |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |
@@ -78,7 +79,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 ## Not built yet
 
 - Sending straight into QuickBooks (TT-21 asks for this; for now it's an import file). A direct link needs a QuickBooks developer app and a small server piece.
-- Automatic nightly sync of the client list from QuickBooks (TT-05). For now, upload a QuickBooks customer export in Lists > Clients.
+- Automatic nightly sync of the client list from QuickBooks (TT-05). For now, upload the QuickBooks Customer Contact List in Lists > Clients and the Vendor Contact List in Lists > Vendors.
 - Saving entries with no signal and syncing later (TT-12)
 - 6 PM reminders for people with no time logged (TT-23)
 - Reading the vendor, amount and date off a receipt photo automatically (for now they're typed in)

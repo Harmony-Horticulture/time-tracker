@@ -141,6 +141,22 @@
     if (r.card_last4 && !/^\d{4}$/.test(r.card_last4)) throw new Error("Card: use the last 4 digits.");
   }
   const fileExt = (file) => { const m = /\.([a-z0-9]+)$/i.exec(file.name || ""); return m ? m[1].toLowerCase() : file.type === "application/pdf" ? "pdf" : "jpg"; };
+  // Contact details shared by clients (also used by the Report Builder)
+  function clientRow(c) {
+    const t = (v) => ((v || "").trim() || null);
+    return {
+      name: c.name, qb_name: c.qb_name || null, properties: c.properties || [], one_off: !!c.one_off, active: c.active !== false,
+      contact_name: t(c.contact_name), contact_email: t(c.contact_email) && t(c.contact_email).toLowerCase(), phone: t(c.phone),
+      bill_address: t(c.bill_address), ship_address: t(c.ship_address),
+    };
+  }
+  function vendorRow(v) {
+    const t = (x) => ((x || "").trim() || null);
+    return {
+      name: v.name.trim(), company: t(v.company), contact_name: t(v.contact_name), email: t(v.email) && t(v.email).toLowerCase(),
+      phone: t(v.phone), address: t(v.address), account_no: t(v.account_no), track_1099: !!v.track_1099, notes: t(v.notes), active: v.active !== false,
+    };
+  }
   function materialRow(m) {
     return {
       name: m.name, unit: m.unit || "each", price: numOrNull(m.price), cost: numOrNull(m.cost),
@@ -229,12 +245,14 @@
         recovery = false;
       },
       async loadLists() {
-        const [clients, materials, serviceTypes] = await Promise.all([
+        const [clients, materials, serviceTypes, vendors] = await Promise.all([
           fetchAll(() => sb.from("clients").select("*").order("name")),
           fetchAll(() => sb.from("materials").select("*").order("name")),
           check(await sb.from("service_types").select("*").order("sort_order").order("name")),
+          // Vendors arrived with supabase/13; an app on an older database just shows none
+          fetchAll(() => sb.from("vendors").select("*").order("name")).catch(() => []),
         ]);
-        return { clients, materials, serviceTypes };
+        return { clients, materials, serviceTypes, vendors };
       },
       async listProfiles() {
         return check(await sb.from("profiles").select("*").order("full_name"));
@@ -313,9 +331,17 @@
         return adminUsers({ action: "reset_password", user_id: userId });
       },
       async saveClient(c) {
-        const row = { name: c.name, qb_name: c.qb_name || null, properties: c.properties || [], one_off: !!c.one_off, active: c.active !== false };
+        const row = clientRow(c);
         if (c.id) await check(await sb.from("clients").update(row).eq("id", c.id));
         else await check(await sb.from("clients").insert(row));
+      },
+      async saveVendor(v) {
+        const row = { ...vendorRow(v), updated_at: new Date().toISOString() };
+        if (v.id) await check(await sb.from("vendors").update(row).eq("id", v.id));
+        else await check(await sb.from("vendors").insert(row));
+      },
+      async importVendors(rows, turnOff) {
+        return check(await sb.rpc("import_vendors", { p_rows: rows, p_turn_off_missing: !!turnOff }));
       },
       async saveMaterial(m) {
         const row = materialRow(m);
@@ -331,15 +357,13 @@
         if (s.id) await check(await sb.from("service_types").update(row).eq("id", s.id));
         else await check(await sb.from("service_types").insert(row));
       },
-      async importClients(rows, turnOff) {
+      async importClients(rows, turnOff, replaceContacts) {
         const existing = await check(await sb.from("clients").select("id, name, qb_name"));
         for (const m of Importers.matchByContact(rows, existing)) {
           await check(await sb.from("clients").update({ name: m.full_name, qb_name: m.full_name }).eq("id", m.id));
         }
-        const res = await check(await sb.rpc("import_clients", { p_rows: rows.map((r) => ({ full_name: r.full_name })), p_turn_off_missing: !!turnOff }));
-        // The internal "Admin - Name" clients aren't in QuickBooks; keep them on
-        if (turnOff) await check(await sb.from("clients").update({ active: true }).ilike("name", "Admin - %"));
-        return res;
+        // The internal "Admin - Name" clients aren't in QuickBooks; import_clients leaves them on
+        return check(await sb.rpc("import_clients", { p_rows: Importers.customerImportRows(rows), p_turn_off_missing: !!turnOff, p_replace_contacts: !!replaceContacts }));
       },
       async importMaterials(rows, turnOff) {
         return check(await sb.rpc("import_materials", { p_rows: rows, p_turn_off_missing: !!turnOff }));
@@ -708,6 +732,7 @@
           clients: db.clients.slice().sort((a, b) => a.name.localeCompare(b.name)),
           materials: db.materials.slice().sort((a, b) => a.name.localeCompare(b.name)),
           serviceTypes: db.serviceTypes.slice().sort((a, b) => a.sort_order - b.sort_order),
+          vendors: (db.vendors || []).slice().sort((a, b) => a.name.localeCompare(b.name)),
         };
       },
       async listProfiles() {
@@ -820,7 +845,7 @@
       },
       async saveClient(c) {
         if (db.clients.some((x) => x.name.toLowerCase() === c.name.toLowerCase() && x.id !== c.id)) throw new Error(friendlyError({ message: "duplicate key" }));
-        const row = { name: c.name, qb_name: c.qb_name || null, properties: c.properties || [], one_off: !!c.one_off, active: c.active !== false };
+        const row = clientRow(c);
         if (c.id) Object.assign(db.clients.find((x) => x.id === c.id), row);
         else db.clients.push({ id: nextId(), ...row });
         save();
@@ -840,18 +865,47 @@
         else db.serviceTypes.push({ id: nextId(), ...row });
         save();
       },
-      async importClients(rows, turnOff) {
+      async importClients(rows, turnOff, replaceContacts) {
         const ids = new Set(); let added = 0, updated = 0, off = 0;
         Importers.matchByContact(rows, db.clients).forEach((m) => {
           const c = db.clients.find((x) => x.id === m.id); c.name = m.full_name; c.qb_name = m.full_name;
         });
-        rows.forEach((r) => {
+        Importers.customerImportRows(rows).forEach((r) => {
           const n = (r.full_name || "").trim(); if (!n) return;
           let c = db.clients.find((x) => (x.qb_name || "").toLowerCase() === n.toLowerCase()) || db.clients.find((x) => x.name.toLowerCase() === n.toLowerCase());
           if (c) { c.qb_name = n; c.active = true; updated++; } else { c = { id: nextId(), name: n, qb_name: n, properties: [], one_off: false, active: true }; db.clients.push(c); added++; }
+          [["email", "contact_email"], ["phone", "phone"], ["contact", "contact_name"]].forEach(([from, to]) => {
+            if (r[from] && (replaceContacts || !c[to])) c[to] = r[from];
+          });
+          if (r.bill_address) c.bill_address = r.bill_address;
+          if (r.ship_address) c.ship_address = r.ship_address;
           ids.add(c.id);
         });
         if (turnOff) db.clients.forEach((c) => { if (c.active && !ids.has(c.id) && !/^admin - /i.test(c.name)) { c.active = false; off++; } });
+        save();
+        return { added, updated, turned_off: off };
+      },
+      async saveVendor(v) {
+        db.vendors = db.vendors || [];
+        if (db.vendors.some((x) => x.name.toLowerCase() === v.name.trim().toLowerCase() && x.id !== v.id)) throw new Error(friendlyError({ message: "duplicate key" }));
+        if (v.id) Object.assign(db.vendors.find((x) => x.id === v.id), vendorRow(v));
+        else db.vendors.push({ id: nextId(), ...vendorRow(v) });
+        save();
+      },
+      async importVendors(rows, turnOff) {
+        db.vendors = db.vendors || [];
+        const ids = new Set(); let added = 0, updated = 0, off = 0;
+        rows.forEach((r) => {
+          const n = (r.name || "").trim(); if (!n) return;
+          let v = db.vendors.find((x) => x.name.toLowerCase() === n.toLowerCase());
+          if (v) {
+            ["company", "contact_name", "email", "phone", "address", "account_no"].forEach((k) => { if (r[k]) v[k] = r[k]; });
+            if (r.track_1099 != null) v.track_1099 = !!r.track_1099;
+            v.name = n; v.active = true; updated++;
+          } else { v = { id: nextId(), ...vendorRow(r) }; db.vendors.push(v); added++; }
+          ids.add(v.id);
+        });
+        if (turnOff) db.vendors.forEach((v) => { if (v.active && !ids.has(v.id)) { v.active = false; off++; } });
         save();
         return { added, updated, turned_off: off };
       },
