@@ -9,7 +9,7 @@ A simple web app for logging billable time and materials, for consultants on the
 **Everyone (consultant or admin)**
 - Signs in with their own account (invite-only; after 5 wrong passwords they're sent to reset it)
 - Logs time: client search (2+ letters, recent clients first, one-off customers marked), property, date (defaults to today; warns for future dates or more than 7 days back), hours in 0.25 steps with + and − buttons, service (their own QuickBooks services first, then shared ones), description up to 500 characters with a microphone for dictation, a site minimum amount and an origination flag
-- Adds materials from the Materials Price List, each in its own unit (tbsp, cup, oz…), or types a new one that's flagged for an admin to review
+- Adds materials from the Materials Price List, each in its own unit (tbsp, cup, oz…) shown beside the quantity on phones and computers, or types a new one, picks its unit, and it's flagged for an admin to review
 - Sees their day and week with totals, with weekdays that have no time highlighted
 - **My earlier entries** under Today on Log time: opens and closes, shows the last 60 days newest first by day (Show older entries for more), with Edit and Delete
 - Edits or deletes their own entries until they go into a QuickBooks file
