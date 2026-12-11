@@ -655,7 +655,7 @@
         <div class="field">
           <label>Materials <span class="muted small" style="font-weight:400">(optional)</span></label>
           <div id="matRows"></div>
-          <datalist id="materialList">${activeMaterials().map((m) => `<option value="${esc(m.name)}">`).join("")}</datalist>
+          <datalist id="materialList">${activeMaterials().map((m) => `<option value="${esc(m.name)}" label="per ${esc(m.unit || "each")}${m.price != null ? " · $" + Number(m.price).toFixed(2) : ""}">`).join("")}</datalist>
           <button type="button" class="secondary small" id="addMat">+ Add material</button>
         </div>
         <div id="formErr" class="error-text" style="margin-bottom:10px"></div>
@@ -1022,9 +1022,16 @@
     };
   }
 
+  // Units people can pick for a material that isn't on the price list yet
+  const MATERIAL_UNITS = ["tbsp", "tsp", "cup", "oz", "fl oz", "lb", "gallon", "quart", "ft", "yard", "each", "bag", "lid"];
   function unitLabel(known, m) {
     if (known) return `<b>${esc(known.unit || "each")}</b>${known.price != null ? `<br><span class="muted">$${Number(known.price).toFixed(2)} / ${esc(known.unit || "each")}</span>` : ""}`;
-    return m && m.name ? '<span class="badge new">New</span>' : "";
+    if (m && m.name) {
+      const cur = m.unit || "";
+      const opts = MATERIAL_UNITS.includes(cur) || !cur ? MATERIAL_UNITS : [cur, ...MATERIAL_UNITS];
+      return `<select class="mat-unit" aria-label="Unit"><option value="">Unit…</option>${opts.map((u) => `<option value="${esc(u)}"${u === cur ? " selected" : ""}>${esc(u)}</option>`).join("")}</select><span class="badge new">New</span>`;
+    }
+    return '<span class="muted">unit</span>';
   }
   function renderMaterialRows() {
     const box = $("#matRows");
@@ -1033,7 +1040,7 @@
       const known = state.lists.materials.find((x) => x.name.toLowerCase() === (m.name || "").toLowerCase());
       return `<div class="mat-row" data-i="${i}">
         <input class="mat-name" list="materialList" placeholder="Search or type a material" value="${esc(m.name)}" aria-label="Material">
-        <input class="mat-qty" type="number" min="0.25" step="0.25" value="${esc(m.quantity)}" aria-label="Quantity">
+        <input class="mat-qty" type="number" min="0.25" step="0.25" inputmode="decimal" value="${esc(m.quantity)}" aria-label="Quantity">
         <span class="unit">${unitLabel(known, m)}</span>
         <button type="button" class="ghost" aria-label="Remove material" data-remove="${i}">✕</button>
       </div>`;
@@ -1067,7 +1074,7 @@
       return {
         name: known ? known.name : name,
         quantity: parseFloat($(".mat-qty", row).value) || 0,
-        unit: known ? known.unit : "",
+        unit: known ? known.unit || "each" : ($(".mat-unit", row) ? $(".mat-unit", row).value : ""),
         unit_price: known && known.price != null ? known.price : null,
         material_id: known ? known.id : null,
         is_new: !!name && !known,
@@ -1087,6 +1094,7 @@
     if (activeServices().length && !f.service_type_id) problems.push("Choose a service.");
     if (!f.description.trim()) problems.push("Add a description.");
     if (f.materials.some((m) => m.name && !(m.quantity > 0))) problems.push("Each material needs a quantity.");
+    if (f.materials.some((m) => m.name && m.is_new && !m.unit)) problems.push("Pick a unit (tbsp, cup, oz…) for each new material.");
     if (f.site_minimum_amount !== "" && !(Number(f.site_minimum_amount) >= 0)) problems.push("Site minimum must be a dollar amount.");
     if (problems.length) { err.textContent = problems.join(" "); return; }
 
@@ -2045,8 +2053,8 @@
     try { rows = await S.listNewMaterials(); } catch (e) { body.textContent = S.friendlyError(e); return; }
     body.innerHTML = rows.length ? `
       <p class="small muted">Materials people typed that aren't on the list yet. Add them to the list, or dismiss if it was a one-off.</p>
-      <div class="table-wrap"><table><thead><tr><th>Material typed</th><th class="num">Qty</th><th>Date</th><th>Person</th><th>Client</th><th></th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.quantity}</td><td>${esc(r.entry_date || "")}</td><td>${esc(r.person_name)}</td><td>${esc(r.client_name)}</td>
+      <div class="table-wrap"><table><thead><tr><th>Material typed</th><th class="num">Qty</th><th>Unit</th><th>Date</th><th>Person</th><th>Client</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.quantity}</td><td>${esc(r.unit || "")}</td><td>${esc(r.entry_date || "")}</td><td>${esc(r.person_name)}</td><td>${esc(r.client_name)}</td>
         <td style="white-space:nowrap"><button type="button" class="small" data-addlist="${r.id}">Add to list</button> <button type="button" class="secondary small" data-dismiss="${r.id}">Dismiss</button></td></tr>`).join("")}
       </tbody></table></div>` : `<p class="muted">Nothing to review.</p>`;
     $$("[data-addlist]", body).forEach((b) => (b.onclick = () => {
