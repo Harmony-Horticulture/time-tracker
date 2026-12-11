@@ -1844,12 +1844,13 @@
     el.innerHTML = `
       <div class="page-head"><div><p class="eyebrow">Admin</p><h1>Lists</h1></div></div>
       <div class="tabs">
-        ${[["clients", "Clients"], ["materials", "Materials"], ["newmats", "New materials to review"], ["services", "Service types"]].map(([id, label]) => `<button type="button" data-tab="${id}" class="${tab === id ? "active" : ""}">${label}</button>`).join("")}
+        ${[["clients", "Clients"], ["vendors", "Vendors"], ["materials", "Materials"], ["newmats", "New materials to review"], ["services", "Service types"]].map(([id, label]) => `<button type="button" data-tab="${id}" class="${tab === id ? "active" : ""}">${label}</button>`).join("")}
       </div>
       <div class="card" id="listBody"></div>`;
     $$("[data-tab]", el).forEach((b) => (b.onclick = () => { state.listsTab = b.dataset.tab; renderLists(); }));
     const body = $("#listBody");
     if (tab === "clients") renderClientsTab(body);
+    if (tab === "vendors") renderVendorsTab(body);
     if (tab === "materials") renderMaterialsTab(body);
     if (tab === "newmats") renderNewMaterialsTab(body);
     if (tab === "services") renderServicesTab(body);
@@ -1857,12 +1858,13 @@
   async function refreshLists() { state.lists = await S.loadLists(); }
 
   // Shared "update from a file" window for clients, materials and services
-  function importModal({ title, intro, accept, turnOffLabel, parse, save }) {
+  function importModal({ title, intro, accept, turnOffLabel, extraLabel, parse, save }) {
     modal(`
       <h2>${esc(title)}</h2>
       <div class="small muted" style="margin-bottom:12px">${intro}</div>
       <div class="field"><label for="imFile">File</label><input id="imFile" type="file" accept="${accept}"></div>
       <div class="field"><label class="check"><input type="checkbox" id="imOff"> ${esc(turnOffLabel)}</label></div>
+      ${extraLabel ? `<div class="field"><label class="check"><input type="checkbox" id="imExtra"> ${esc(extraLabel)}</label></div>` : ""}
       <div id="imInfo" class="small"></div>
       <div class="btn-row" style="justify-content:flex-end;margin-top:12px"><button class="secondary" data-close>Cancel</button><button data-go disabled>Update list</button></div>`,
     (m, close) => {
@@ -1880,14 +1882,18 @@
       };
       $("[data-go]", m).onclick = async () => {
         try {
-          const r = await save(rows, $("#imOff", m).checked);
+          const go = $("[data-go]", m); go.disabled = true; go.textContent = "Updating…";
+          const r = await save(rows, $("#imOff", m).checked, extraLabel ? $("#imExtra", m).checked : false);
           await refreshLists(); close();
-          toast(`${r.added} added, ${r.updated} updated${r.turned_off ? `, ${r.turned_off} turned off` : ""}.`);
+          toast(`${r.added} added, ${r.updated} matched${r.changed != null ? ` (${r.changed} with new details)` : ""}${r.turned_off ? `, ${r.turned_off} turned off` : ""}.`);
           renderLists();
-        } catch (e) { fail(e); }
+        } catch (e) { $("[data-go]", m).disabled = false; $("[data-go]", m).textContent = "Update list"; fail(e); }
       };
     });
   }
+  // "a@b.com" / "(480) 555-0101" as tap-to-email and tap-to-call links
+  const mailLink = (e) => (e ? `<a href="mailto:${esc(e)}">${esc(e)}</a>` : "");
+  const telLink = (p) => (p ? p.split(/,\s*/).map((x) => { const d = x.replace(/[^\d+]/g, ""); return d.length >= 7 ? `<a href="tel:${esc(d)}">${esc(x)}</a>` : esc(x); }).join("<br>") : "");
 
   function renderClientsTab(body) {
     body.innerHTML = `
@@ -1899,14 +1905,17 @@
         <button type="button" class="secondary" id="clImport">Update from QuickBooks</button>
       </div>
       <div class="table-wrap" id="clTable"></div>
-      <p class="hint">Customers are matched on their QuickBooks full name, so two customers with the same short name stay separate. Turn a client off instead of deleting it: it disappears from search but old entries keep the name.</p>`;
+      <p class="hint">Customers are matched on their QuickBooks full name, so two customers with the same short name stay separate. Update from QuickBooks also brings in each customer's email, phone, contact name and addresses. Turn a client off instead of deleting it: it disappears from search but old entries keep the name.</p>`;
     const draw = () => {
       const q = $("#clSearch").value.trim().toLowerCase();
       const type = $("#clType").value;
-      const list = state.lists.clients.filter((c) => (!q || c.name.toLowerCase().includes(q) || (c.qb_name || "").toLowerCase().includes(q))
+      const list = state.lists.clients.filter((c) => (!q || [c.name, c.qb_name, c.contact_name, c.contact_email, c.phone, c.bill_address, c.ship_address].some((x) => (x || "").toLowerCase().includes(q)))
         && (!type || (type === "oneoff") === !!c.one_off));
-      $("#clTable").innerHTML = `<table><thead><tr><th>Client</th><th>QuickBooks full name</th><th>Type</th><th>Properties</th><th>Active</th><th></th></tr></thead><tbody>
-        ${list.slice(0, 150).map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.qb_name || "—")}</td><td>${c.one_off ? '<span class="badge oneoff">One-off</span>' : "Recurring"}</td><td>${esc((c.properties || []).join(", "))}</td><td>${c.active ? "Yes" : "No"}</td><td><button type="button" class="ghost small" data-cl="${c.id}">Edit</button></td></tr>`).join("")}
+      $("#clTable").innerHTML = `<table><thead><tr><th>Client</th><th>Contact</th><th>Address</th><th>Type</th><th>Properties</th><th>Active</th><th></th></tr></thead><tbody>
+        ${list.slice(0, 150).map((c) => `<tr><td>${esc(c.name)}${c.qb_name && c.qb_name !== c.name ? `<div class="small muted">QuickBooks: ${esc(c.qb_name)}</div>` : ""}</td>
+          <td class="small">${[c.contact_name && c.contact_name !== c.name ? esc(c.contact_name) : "", mailLink(c.contact_email), telLink(c.phone)].filter(Boolean).join("<br>") || '<span class="muted">—</span>'}</td>
+          <td class="small">${esc(c.ship_address || c.bill_address || "") || '<span class="muted">—</span>'}</td>
+          <td>${c.one_off ? '<span class="badge oneoff">One-off</span>' : "Recurring"}</td><td>${esc((c.properties || []).join(", "))}</td><td>${c.active ? "Yes" : "No"}</td><td><button type="button" class="ghost small" data-cl="${c.id}">Edit</button></td></tr>`).join("")}
         </tbody></table>${list.length > 150 ? `<p class="hint">Showing 150 of ${list.length}. Search to narrow it down.</p>` : ""}`;
       $$("[data-cl]").forEach((b) => (b.onclick = () => clientModal(clientById(b.dataset.cl))));
     };
@@ -1916,11 +1925,12 @@
     $("#clBulk").onclick = bulkClientsModal;
     $("#clImport").onclick = () => importModal({
       title: "Update customers from QuickBooks",
-      intro: "In QuickBooks, go to <b>Sales &gt; Customers</b>, click the export icon and choose <b>Export to Excel</b>. Choose that file here. Customers are matched on their <b>Customer full name</b>. A client first added under the contact's name (like &quot;Joel Broder&quot;) is renamed to its QuickBooks name (like &quot;59 Evergreen&quot;) and keeps its time. New ones are added, and existing ones keep their properties and one-off setting.",
+      intro: "In QuickBooks, go to <b>Reports</b>, open <b>Customer Contact List</b>, and use <b>Export &gt; Export to Excel</b>. Choose that file here. Customers are matched on their <b>Customer full name</b>, and each one's email, phone, contact name, bill address and ship address come in with it. A client first added under the contact's name (like &quot;Joel Broder&quot;) is renamed to its QuickBooks name (like &quot;59 Evergreen&quot;) and keeps its time. New ones are added, and existing ones keep their properties and one-off setting. Blank cells in the file never erase anything.",
       accept: ".xlsx,.csv",
       turnOffLabel: "Turn off customers that aren't in this file",
+      extraLabel: "Replace emails, phones and contact names with QuickBooks's (otherwise QuickBooks only fills in blanks)",
       parse: Importers.parseQuickBooksCustomers,
-      save: (rows, off) => S.importClients(rows, off),
+      save: (rows, off, replace) => S.importClients(rows, off, replace),
     });
     draw();
   }
@@ -1978,6 +1988,11 @@
       <div class="field"><label for="cmName">Client name <span class="req">*</span></label><input id="cmName" value="${esc(c.name)}"></div>
       <div class="field"><label for="cmQB">QuickBooks full name</label><input id="cmQB" value="${esc(c.qb_name || "")}" placeholder="Exactly as in QuickBooks"><div class="hint">Used to match customers and on the QuickBooks file.</div></div>
       <div class="field"><label for="cmProps">Properties</label><textarea id="cmProps" placeholder="One per line">${esc((c.properties || []).join("\n"))}</textarea></div>
+      <div class="field"><label for="cmContact">Contact name</label><input id="cmContact" value="${esc(c.contact_name || "")}"></div>
+      <div class="field"><label for="cmEmail">Email</label><input id="cmEmail" type="email" value="${esc(c.contact_email || "")}"><div class="hint">Filled in on reports sent to this client.</div></div>
+      <div class="field"><label for="cmPhone">Phone</label><input id="cmPhone" type="tel" value="${esc(c.phone || "")}"></div>
+      <div class="field"><label for="cmBill">Bill address</label><input id="cmBill" value="${esc(c.bill_address || "")}"></div>
+      <div class="field"><label for="cmShip">Ship address (property)</label><input id="cmShip" value="${esc(c.ship_address || "")}"></div>
       <div class="field"><label class="check"><input type="checkbox" id="cmOneOff" ${c.one_off ? "checked" : ""}> One-off customer (not recurring)</label></div>
       <div class="field"><label class="check"><input type="checkbox" id="cmActive" ${c.active ? "checked" : ""}> Active</label></div>
       <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Save</button></div>`,
@@ -1987,8 +2002,80 @@
         const name = $("#cmName", m).value.trim();
         if (!name) return toast("Client name is needed.", true);
         try {
-          await S.saveClient({ id: c.id, name, qb_name: $("#cmQB", m).value.trim(), properties: $("#cmProps", m).value.split("\n").map((s) => s.trim()).filter(Boolean), one_off: $("#cmOneOff", m).checked, active: $("#cmActive", m).checked });
+          await S.saveClient({ id: c.id, name, qb_name: $("#cmQB", m).value.trim(), properties: $("#cmProps", m).value.split("\n").map((s) => s.trim()).filter(Boolean), one_off: $("#cmOneOff", m).checked, active: $("#cmActive", m).checked,
+            contact_name: $("#cmContact", m).value, contact_email: $("#cmEmail", m).value, phone: $("#cmPhone", m).value, bill_address: $("#cmBill", m).value, ship_address: $("#cmShip", m).value });
           await refreshLists(); close(); toast("Client saved."); renderLists();
+        } catch (e) { fail(e); }
+      };
+    });
+  }
+
+  function renderVendorsTab(body) {
+    const vendors = state.lists.vendors || [];
+    body.innerHTML = `
+      <div class="btn-row" style="margin-bottom:12px">
+        <input id="vdSearch" type="search" placeholder="Search vendors" style="max-width:320px">
+        <select id="vdShow" style="max-width:200px"><option value="">Active vendors</option><option value="contact">With contact details</option><option value="1099">Tracked for 1099</option><option value="off">Turned off</option></select>
+        <button type="button" id="vdAdd">+ Add vendor</button>
+        <button type="button" class="secondary" id="vdImport">Update from QuickBooks</button>
+      </div>
+      <div class="table-wrap" id="vdTable"></div>
+      <p class="hint">Vendors are matched on their QuickBooks vendor name. Update from QuickBooks adds new vendors and fills in contact details; notes you add here stay. Everyone signed in can look up a vendor; only admins can change the list.</p>`;
+    const draw = () => {
+      const q = $("#vdSearch").value.trim().toLowerCase();
+      const show = $("#vdShow").value;
+      const list = vendors.filter((v) => (show === "off" ? !v.active : v.active)
+        && (show !== "contact" || v.email || v.phone)
+        && (show !== "1099" || v.track_1099)
+        && (!q || [v.name, v.company, v.contact_name, v.email, v.phone, v.address, v.notes].some((x) => (x || "").toLowerCase().includes(q))));
+      $("#vdTable").innerHTML = !vendors.length
+        ? `<p class="muted">No vendors yet. Click <b>Update from QuickBooks</b> and choose the Vendor Contact List export.</p>`
+        : `<table><thead><tr><th>Vendor</th><th>Contact</th><th>Address</th><th>1099</th><th></th></tr></thead><tbody>
+        ${list.slice(0, 200).map((v) => `<tr><td>${esc(v.name)}${v.company ? `<div class="small muted">${esc(v.company)}</div>` : ""}${v.notes ? `<div class="small">${esc(v.notes)}</div>` : ""}</td>
+          <td class="small">${[esc(v.contact_name || ""), mailLink(v.email), telLink(v.phone)].filter(Boolean).join("<br>") || '<span class="muted">—</span>'}</td>
+          <td class="small">${esc(v.address || "") || '<span class="muted">—</span>'}</td><td>${v.track_1099 ? "Yes" : ""}</td>
+          <td><button type="button" class="ghost small" data-vd="${v.id}">Edit</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted">No vendors match.</td></tr>`}
+        </tbody></table>${list.length > 200 ? `<p class="hint">Showing 200 of ${list.length}. Search to narrow it down.</p>` : ""}`;
+      $$("[data-vd]").forEach((b) => (b.onclick = () => vendorModal(vendors.find((v) => String(v.id) === b.dataset.vd))));
+    };
+    $("#vdSearch").oninput = draw;
+    $("#vdShow").onchange = draw;
+    $("#vdAdd").onclick = () => vendorModal(null);
+    $("#vdImport").onclick = () => importModal({
+      title: "Update vendors from QuickBooks",
+      intro: "In QuickBooks, go to <b>Reports</b>, open <b>Vendor Contact List</b>, and use <b>Export &gt; Export to Excel</b>. Choose that file here. Vendors are matched on their <b>Vendor</b> name. New ones are added; for existing ones, QuickBooks fills in company, contact, email, phone, address and account number. Blank cells never erase anything, and tax IDs are not brought in.",
+      accept: ".xlsx,.csv",
+      turnOffLabel: "Turn off vendors that aren't in this file",
+      parse: Importers.parseQuickBooksVendors,
+      save: (rows, off) => S.importVendors(rows, off),
+    });
+    draw();
+  }
+  function vendorModal(v) {
+    v = v || { name: "", active: true };
+    modal(`
+      <h2>${v.id ? "Edit vendor" : "Add vendor"}</h2>
+      <div class="field"><label for="vmName">Vendor name <span class="req">*</span></label><input id="vmName" value="${esc(v.name)}"><div class="hint">Exactly as in QuickBooks, so updates match.</div></div>
+      <div class="field"><label for="vmCo">Company</label><input id="vmCo" value="${esc(v.company || "")}"></div>
+      <div class="field"><label for="vmContact">Contact name</label><input id="vmContact" value="${esc(v.contact_name || "")}"></div>
+      <div class="field"><label for="vmEmail">Email</label><input id="vmEmail" type="email" value="${esc(v.email || "")}"></div>
+      <div class="field"><label for="vmPhone">Phone</label><input id="vmPhone" type="tel" value="${esc(v.phone || "")}"></div>
+      <div class="field"><label for="vmAddr">Address</label><input id="vmAddr" value="${esc(v.address || "")}"></div>
+      <div class="field"><label for="vmAcct">Our account number with them</label><input id="vmAcct" value="${esc(v.account_no || "")}"></div>
+      <div class="field"><label for="vmNotes">Notes</label><textarea id="vmNotes" rows="3" placeholder="What they supply, who to ask for, terms">${esc(v.notes || "")}</textarea></div>
+      <div class="field"><label class="check"><input type="checkbox" id="vm1099" ${v.track_1099 ? "checked" : ""}> Tracked for 1099</label></div>
+      <div class="field"><label class="check"><input type="checkbox" id="vmActive" ${v.active !== false ? "checked" : ""}> Active</label></div>
+      <div class="btn-row" style="justify-content:flex-end"><button class="secondary" data-close>Cancel</button><button data-go>Save</button></div>`,
+    (m, close) => {
+      $("[data-close]", m).onclick = close;
+      $("[data-go]", m).onclick = async () => {
+        const name = $("#vmName", m).value.trim();
+        if (!name) return toast("Vendor name is needed.", true);
+        try {
+          await S.saveVendor({ id: v.id, name, company: $("#vmCo", m).value, contact_name: $("#vmContact", m).value, email: $("#vmEmail", m).value,
+            phone: $("#vmPhone", m).value, address: $("#vmAddr", m).value, account_no: $("#vmAcct", m).value, notes: $("#vmNotes", m).value,
+            track_1099: $("#vm1099", m).checked, active: $("#vmActive", m).checked });
+          await refreshLists(); close(); toast("Vendor saved."); renderLists();
         } catch (e) { fail(e); }
       };
     });
