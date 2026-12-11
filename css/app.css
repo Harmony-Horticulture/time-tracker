@@ -283,3 +283,7 @@ details.history[open] > summary::before { transform: rotate(90deg); }
 .card.finishing { border: 2px solid var(--pink); }
 .finish-note { background: rgba(240, 101, 165, 0.08); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; color: var(--brown); }
 .nag-chip { background: rgba(240, 101, 165, 0.08); color: var(--brown); border: 1px solid var(--pink); border-radius: 999px; padding: 2px 10px; font-size: 0.8rem; font-weight: 600; cursor: pointer; min-height: 0; }
+
+/* The Harmony logo opens the home page with all the apps (report-builder/home.html) */
+a.home-link { display: block; line-height: 0; }
+.topbar a.home-link { display: inline-block; }

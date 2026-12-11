@@ -222,6 +222,8 @@
     mileage: svg('<path d="M5 17h14M6.5 17l1.6-5.2A2 2 0 0 1 10 10.4h4a2 2 0 0 1 1.9 1.4L17.5 17"/><circle cx="8" cy="18.5" r="1.5"/><circle cx="16" cy="18.5" r="1.5"/><path d="M12 3v4M9.5 5.5 12 3l2.5 2.5"/>'),
     receipts: svg('<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/>'),
     report: svg('<path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>'),
+    home: svg('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>'),
+    leads: svg('<rect x="3" y="4" width="5" height="16" rx="1.2"/><rect x="9.5" y="4" width="5" height="11" rx="1.2"/><rect x="16" y="4" width="5" height="7" rx="1.2"/>'),
     sops: svg('<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10a2 2 0 0 1 2 2v14a1.5 1.5 0 0 0-1.5-1.5h-5A1.5 1.5 0 0 1 4 17z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H14a2 2 0 0 0-2 2v14a1.5 1.5 0 0 1 1.5-1.5h5a1.5 1.5 0 0 0 1.5-1.5z"/>'),
   };
   // "Build a report" opens the separate report-building app, for every role
@@ -230,6 +232,12 @@
   // "SOPs" opens the SOP library, which lives in the report-building app (same login), for every role
   const sopsUrl = () => reportUrl().replace(/\/?$/, "/") + "sops.html";
   const sopsLink = (cls, inner) => `<a class="${cls}" href="${esc(sopsUrl())}" target="_blank" rel="noopener">${inner}</a>`;
+  // "All apps" opens the home page that links to every app the person's role can use (it lives in the report-building app, same login)
+  const homeUrl = () => reportUrl().replace(/\/?$/, "/") + "home.html";
+  const homeLink = (cls, inner) => `<a class="${cls}" href="${esc(homeUrl())}">${inner}</a>`;
+  // "Leads" opens the Harmony Leads board, for admins (the database keeps leads to admins too)
+  const leadsUrl = () => reportUrl().replace(/\/?$/, "/") + "leads-app/";
+  const leadsLink = (cls, inner) => `<a class="${cls}" href="${esc(leadsUrl())}" target="_blank" rel="noopener">${inner}</a>`;
   function navItems() {
     const items = [
       { id: "log", label: "Log time" },
@@ -242,18 +250,20 @@
   }
   function renderNav() {
     const items = navItems();
-    let side = "";
+    let side = homeLink("nav-link", `${ICONS.home}<span>All apps</span>`);
     let shownAdmin = false;
+    const otherApps = () => reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`) + (isAdmin() ? leadsLink("nav-link", `${ICONS.leads}<span>Leads</span>`) : "");
     items.forEach((i) => {
-      if (i.admin && !shownAdmin) { side += reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`); }
+      if (i.admin && !shownAdmin) { side += otherApps(); }
       if (i.admin && !shownAdmin) { side += `<div class="nav-label">Admin</div>`; shownAdmin = true; }
       side += `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${ICONS[i.id]}<span>${esc(i.label)}</span></button>`;
     });
-    if (!shownAdmin) side += reportLink("nav-link", `${ICONS.report}<span>Build a report</span>`) + sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`);
+    if (!shownAdmin) side += otherApps();
     $("#sideNav").innerHTML = side;
+    $$("[data-home-link]").forEach((a) => (a.href = homeUrl()));
     // Phone menu: big buttons with icons; past the first four, the rest open from More (js/bottomnav.js)
     const bottom = items.map((i) => `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "active" : ""}">${ICONS[i.id] || ""}<span>${esc(i.label)}</span></button>`);
-    bottom.splice(4, 0, reportLink("nav-link", `${ICONS.report}<span>Report</span>`), sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`));
+    bottom.splice(4, 0, reportLink("nav-link", `${ICONS.report}<span>Report</span>`), sopsLink("nav-link", `${ICONS.sops}<span>SOPs</span>`), ...(isAdmin() ? [leadsLink("nav-link", `${ICONS.leads}<span>Leads</span>`)] : []), homeLink("nav-link", `${ICONS.home}<span>All apps</span>`));
     $("#bottomNav").innerHTML = bottom.join("");
     $$("[data-view]").forEach((b) => (b.onclick = () => go(b.dataset.view)));
   }
