@@ -576,7 +576,7 @@
     function seed() {
       const base = window.HH_DEMO_DATA || { clients: [], materials: [] };
       const people = [
-        { id: "u-krista", email: "krista@example.com", full_name: "Krista", role: "admin", qb_name: "Krista", active: true, clock_on: true },
+        { id: "u-krista", email: "krista@example.com", full_name: "Krista", role: "admin", qb_name: "Krista", active: true, clock_on: true, combine_same_day: true },
         { id: "u-kasey", email: "kasey@example.com", full_name: "Kasey Harman", role: "admin", qb_name: "Kasey Harman", active: true },
         { id: "u-robbie", email: "robbie@example.com", full_name: "Robbie Stephens", role: "consultant", qb_name: "Robbie Stephens", active: true },
         { id: "u-kristen", email: "kristen@example.com", full_name: "Kristen Battafarano", role: "consultant", qb_name: "Kristen Battafarano", active: false },
