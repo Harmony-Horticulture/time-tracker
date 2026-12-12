@@ -1,7 +1,7 @@
 // Harmony Horticulture Time Tracker: lets phones install the app and open it quickly.
 // Always tries the network first, so a new version shows up as soon as it's on GitHub.
 // Falls back to the saved copy when there's no signal. Database calls are never saved here.
-const CACHE = "hh-time-v26";
+const CACHE = "hh-time-v27";
 const SHELL = [
   "./", "index.html", "manifest.webmanifest", "css/app.css",
   "js/config.js", "js/demo-data.js", "js/importers.js", "js/xlsx-lite.js", "js/consultant-check.js", "js/receipt-match.js", "js/receipt-sheet.js", "js/store.js", "js/exports.js", "js/app.js", "js/bottomnav.js",

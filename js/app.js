@@ -737,6 +737,7 @@
     if (!box) return;
     clearInterval(state.clockTimer);
     try {
+      await stopForgottenClocks(true);
       const [open, todayRows] = await Promise.all([S.openClock(state.me.id), S.listClock({ userId: state.me.id, from: dayStartIso(today()) })]);
       if (!$("#clockCard")) return;
       const doneToday = todayRows.filter((c) => c.clock_out).reduce((m, c) => m + clockMins(c), 0);
@@ -750,6 +751,8 @@
           </div>`;
         state.clockTimer = setInterval(() => {
           if (!$("#clockLive")) return clearInterval(state.clockTimer);
+          // Past the limit: the clock stops by itself and asks for the real time
+          if (state.clockMax && clockMins(open) >= state.clockMax * 60) { clearInterval(state.clockTimer); renderClockCard(); renderClockNag(); return; }
           $("#clockLive").textContent = hms(open);
           $("#clockToday").textContent = hm(doneToday + clockMins(open));
         }, 1000);
@@ -778,7 +781,7 @@
             <div><p class="eyebrow">Clocked out</p><div class="clock-live">${hm(doneToday)}</div><div class="small muted">Clocked today</div></div>
             <button type="button" class="clock-btn" id="clockIn">Clock in</button>
           </div>
-          <p class="small muted" style="margin:8px 0 0">Clock in when you start a task or get to a property. When you clock out, the hours fill in below for you.</p>
+          <p class="small muted" style="margin:8px 0 0">Clock in when you start a task or get to a property. When you clock out, the hours fill in below for you.${state.clockMax ? ` If you forget to clock out, the clock stops by itself after ${+state.clockMax} hours and asks you for the real time.` : ""}</p>
           ${last ? `<div class="clock-last"><span>Last stretch: ${esc(clockTime(last.clock_in))} to ${esc(clockTime(last.clock_out))}, ${hm(clockMins(last))} (${fmtH(quarterHours(clockMins(last)))} h)</span>
             <button type="button" class="secondary small" id="clockLog">Fill in these hours again</button></div>` : ""}`;
         $("#clockIn").onclick = async (e) => {
@@ -803,12 +806,31 @@
   // ---------- Clocked time that hasn't been logged yet ----------
   // Hours still to log from one stretch (nearest quarter hour, less what's already saved as entries)
   const clockLeft = (c) => (c.clock_out && !c.skipped ? Math.max(0, quarterHours(clockMins(c)) - Number(c.logged_hours || 0)) : 0);
+  // Stopped by the app because the person forgot to clock out, and not checked yet
+  const needsCheck = (c) => !!(c.auto_closed && c.clock_out && !c.skipped);
+  // Forgotten clocks (supabase/16_auto_clock_out.sql): stop any clock running past the limit.
+  // Checked at most once a minute unless forced.
+  function stopForgottenClocks(force) {
+    // A check already running or just done is shared, so the clock card and the reminder agree
+    if (state.clockCheck && (state.clockCheck.running || (!force && Date.now() - state.clockCheck.at < 60000))) return state.clockCheck.promise;
+    const check = { at: Date.now(), running: true };
+    check.promise = (async () => {
+      try {
+        if (state.clockMax === undefined) state.clockMax = await S.clockMaxHours();
+        if (state.clockMax) await S.closeForgottenClocks();
+      } catch (e) { /* not set up yet */ }
+      check.running = false;
+    })();
+    state.clockCheck = check;
+    return check.promise;
+  }
   const stretchText = (c) => `${niceDate(localDay(c.clock_in))}, ${clockTime(c.clock_in)} to ${clockTime(c.clock_out)}`;
   async function unloggedStretches(userId) {
     const rows = await S.listClock({ userId, from: dayStartIso(addDays(today(), -30)) });
-    return rows.filter((c) => clockLeft(c) >= 0.25).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
+    return rows.filter((c) => clockLeft(c) >= 0.25 || needsCheck(c)).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
   }
   function logStretch(c) {
+    if (needsCheck(c)) return reviewAutoClock(c);
     state.form = Object.assign(blankForm(), { user_id: state.me.id, hours: clockLeft(c), entry_date: localDay(c.clock_in), clock_id: c.id });
     if (state.view === "log") { renderLog().then(() => { renderClockNag(); focusClient(); }); }
     else { go("log"); focusClient(); }
@@ -830,17 +852,59 @@
     const box = $("#clockNag");
     if (!box || !state.me) return;
     try {
+      await stopForgottenClocks();
       const formId = state.view === "log" && state.form && !state.form.id ? state.form.clock_id : null;
-      const rows = (await unloggedStretches(state.me.id)).filter((c) => c.id !== formId);
+      const rows = (await unloggedStretches(state.me.id)).filter((c) => c.id !== formId || needsCheck(c));
       if (!rows.length) { box.className = "clock-nag hidden"; box.innerHTML = ""; return; }
+      const forgot = rows.filter(needsCheck);
       box.className = "clock-nag";
-      box.innerHTML = `<div class="nag-head"><strong>${rows.length === 1 ? "You have clocked time that isn't logged yet" : `You have ${rows.length} clocked stretches that aren't logged yet`}</strong>
-          <span class="small">Your hours only count once they're saved as a time entry.</span></div>
-        ${rows.map((c) => `<div class="nag-row"><span>${esc(stretchText(c))} · <strong>${fmtH(clockLeft(c))} h</strong> to log</span>
+      box.innerHTML = `<div class="nag-head"><strong>${forgot.length ? (forgot.length === 1 ? "You forgot to clock out, so the app stopped your clock" : `You forgot to clock out ${forgot.length} times, so the app stopped your clock`) : rows.length === 1 ? "You have clocked time that isn't logged yet" : `You have ${rows.length} clocked stretches that aren't logged yet`}</strong>
+          <span class="small">${forgot.length ? "Check when you really stopped working, then log the hours. " : ""}Your hours only count once they're saved as a time entry.</span></div>
+        ${rows.map((c) => needsCheck(c)
+          ? `<div class="nag-row"><span>${esc(stretchText(c))} · <strong>stopped automatically</strong>, check the time</span>
+          <span class="btn-row"><button type="button" class="small" data-nag-log="${esc(c.id)}">Check the time</button><button type="button" class="ghost small" data-nag-skip="${esc(c.id)}">Not work time</button></span></div>`
+          : `<div class="nag-row"><span>${esc(stretchText(c))} · <strong>${fmtH(clockLeft(c))} h</strong> to log</span>
           <span class="btn-row"><button type="button" class="small" data-nag-log="${esc(c.id)}">Log it now</button><button type="button" class="ghost small" data-nag-skip="${esc(c.id)}">Not work time</button></span></div>`).join("")}`;
       $$("[data-nag-log]", box).forEach((b) => (b.onclick = () => logStretch(rows.find((c) => c.id === b.dataset.nagLog))));
       $$("[data-nag-skip]", box).forEach((b) => (b.onclick = () => skipStretch(rows.find((c) => c.id === b.dataset.nagSkip))));
+      // Once per visit, ask right away about a clock the app stopped
+      if (forgot.length && !state.autoAsked && !$("#modalRoot").innerHTML) { state.autoAsked = true; reviewAutoClock(forgot[0]); }
     } catch (e) { box.className = "clock-nag hidden"; }
+  }
+  // A clock the app stopped by itself: ask when the person really stopped, then log the hours
+  function reviewAutoClock(c) {
+    const hhmm = (iso) => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+    const day = localDay(c.clock_in);
+    const ran = String(Math.round(clockMins(c) / 6) / 10);
+    modal(`<h2>You forgot to clock out</h2>
+      <p>Your clock was still running from <strong>${esc(clockTime(c.clock_in))} on ${esc(niceDate(day))}</strong>, so the app stopped it after ${ran} hours, at ${esc(clockTime(c.clock_out))}. <strong>When did you actually stop working?</strong></p>
+      <div class="grid2">
+        <div class="field"><label for="arOut">I stopped working at</label><input type="time" id="arOut" value="${hhmm(c.clock_out)}"></div>
+        <div class="field"><label for="arNote">Note (optional)</label><input id="arNote" maxlength="200" value="${esc(c.note || "Forgot to clock out")}"></div>
+      </div>
+      <p class="small muted">If you stopped after midnight, the time counts on the next day. Your hours aren't logged until you save the entry on the next screen.</p>
+      <p class="error-text" id="arErr"></p>
+      <div class="btn-row" style="justify-content:space-between">
+        <button type="button" class="ghost" id="arSkip">Not work time</button>
+        <span class="btn-row"><button type="button" class="secondary" id="arLater">Later</button><button type="button" id="arSave">Save and log my hours</button></span>
+      </div>`, (m, close) => {
+      $("#arLater", m).onclick = close;
+      $("#arSkip", m).onclick = () => { close(); skipStretch(c); };
+      $("#arSave", m).onclick = async (e) => {
+        const t = $("#arOut", m).value;
+        if (!t) { $("#arErr", m).textContent = "Please enter the time you stopped working."; return; }
+        let o = new Date(`${day}T${t}:00`);
+        if (o <= new Date(c.clock_in)) o = new Date(o.getTime() + 86400000);
+        e.target.disabled = true;
+        try {
+          const row = await S.saveClock({ id: c.id, user_id: c.user_id, clock_in: c.clock_in, clock_out: o.toISOString(), note: $("#arNote", m).value.trim(), auto_closed: false });
+          close();
+          if (clockLeft(row) >= 0.25) { toast(`Clock out set to ${clockTime(row.clock_out)}. Now pick the client and save.`); logStretch(row); }
+          else { toast("Clock out time saved."); renderClockNag(); }
+          if (state.view === "mytime") renderMyTime();
+        } catch (err) { e.target.disabled = false; $("#arErr", m).textContent = S.friendlyError(err); }
+      };
+    });
   }
   // Right after clocking out: a box that has to be answered
   function finishPrompt(row) {
@@ -876,7 +940,7 @@
         const dayRows = rows.filter((c) => localDay(c.clock_in) === d).sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
         if (!dayRows.length) continue;
         html += `<div class="day"><div class="day-head"><h3>${esc(niceDate(d))}</h3><span class="hrs">${hm(dayRows.reduce((m, c) => m + clockMins(c), 0))}</span></div>
-          ${dayRows.map((c) => `<div class="clock-punch"><span>${esc(clockTime(c.clock_in))} to ${c.clock_out ? esc(clockTime(c.clock_out)) : "<strong>now</strong>"}${c.note ? ` <span class="muted">· ${esc(c.note)}</span>` : ""}${clockLeft(c) >= 0.25 ? ` <button type="button" class="nag-chip" data-clklog="${esc(c.id)}">${fmtH(clockLeft(c))} h not logged</button>` : ""}</span>
+          ${dayRows.map((c) => `<div class="clock-punch"><span>${esc(clockTime(c.clock_in))} to ${c.clock_out ? esc(clockTime(c.clock_out)) : "<strong>now</strong>"}${c.note ? ` <span class="muted">· ${esc(c.note)}</span>` : ""}${needsCheck(c) ? ` <button type="button" class="nag-chip" data-clklog="${esc(c.id)}">Stopped automatically · check the time</button>` : clockLeft(c) >= 0.25 ? ` <button type="button" class="nag-chip" data-clklog="${esc(c.id)}">${fmtH(clockLeft(c))} h not logged</button>` : ""}</span>
             <span><span class="hrs">${hm(clockMins(c))}</span> <button type="button" class="ghost small" data-clk="${esc(c.id)}">Edit</button></span></div>`).join("")}</div>`;
       }
       box.innerHTML = html;
@@ -911,7 +975,7 @@
         let outIso = null;
         if (tout) { let o = new Date(`${d}T${tout}:00`); if (o <= new Date(inIso)) o = new Date(o.getTime() + 86400000); outIso = o.toISOString(); }
         try {
-          await S.saveClock({ id: c ? c.id : null, user_id: state.me.id, clock_in: inIso, clock_out: outIso, note: $("#ckNote", m).value.trim() });
+          await S.saveClock({ id: c ? c.id : null, user_id: c ? c.user_id : state.me.id, clock_in: inIso, clock_out: outIso, note: $("#ckNote", m).value.trim(), ...(c && c.auto_closed ? { auto_closed: false } : {}) });
           close(); toast("Saved."); after();
         } catch (e) { $("#ckErr", m).textContent = S.friendlyError(e); }
       };
@@ -1423,7 +1487,8 @@
     const box = $("#rvUnlogged");
     if (!box) return;
     try {
-      const rows = (await S.listClock({ from: dayStartIso(addDays(today(), -30)) })).filter((c) => clockLeft(c) >= 0.25)
+      await stopForgottenClocks(true);
+      const rows = (await S.listClock({ from: dayStartIso(addDays(today(), -30)) })).filter((c) => clockLeft(c) >= 0.25 || needsCheck(c))
         .sort((a, b) => (a.clock_in < b.clock_in ? -1 : 1));
       if (!$("#rvUnlogged")) return;
       if (!rows.length) { box.classList.add("hidden"); return; }
@@ -1432,9 +1497,29 @@
       box.innerHTML = `<h2 style="margin-top:0">Clocked but not logged</h2>
         <p class="small muted" style="margin-top:0">Clock stretches from the last 30 days with hours nobody has saved as a time entry yet: ${fmtH(total)} hours in all. Each person sees a reminder in the app until they log it or mark it not work time.</p>
         <div class="table-wrap"><table><thead><tr><th>Person</th><th>When</th><th>Clocked</th><th>Still to log</th></tr></thead><tbody>
-        ${rows.map((c) => `<tr><td>${esc(personName(c.user_id))}</td><td>${esc(stretchText(c))}</td><td>${esc(hm(clockMins(c)))}</td><td><strong>${fmtH(clockLeft(c))} h</strong></td></tr>`).join("")}
+        ${rows.map((c) => `<tr><td>${esc(personName(c.user_id))}</td><td>${esc(stretchText(c))}${needsCheck(c) ? ` <span class="nag-chip" style="cursor:default">Forgot to clock out · not checked yet</span>` : ""}</td><td>${esc(hm(clockMins(c)))}</td><td><strong>${fmtH(clockLeft(c))} h</strong></td></tr>`).join("")}
         </tbody></table></div>`;
     } catch (e) { box.classList.add("hidden"); }
+  }
+  // ---------- Forgotten clocks: how long a clock can run before it stops by itself ----------
+  async function drawClockMax() {
+    const box = $("#rvClockMax");
+    if (!box) return;
+    let h = null;
+    try { h = await S.clockMaxHours(); } catch (e) { h = null; }
+    if (!$("#rvClockMax") || !h) return; // hidden until supabase/16_auto_clock_out.sql is run
+    box.classList.remove("hidden");
+    box.innerHTML = `<h2 style="margin-top:0">Forgotten clocks</h2>
+      <p class="small muted" style="margin-top:0">If someone forgets to clock out, their clock stops by itself after this many hours. They're asked when they really stopped and to log the hours.</p>
+      <div class="btn-row" style="align-items:flex-end">
+        <div class="field" style="margin:0"><label for="rvMaxH">Stop a clock after (hours)</label><input type="number" id="rvMaxH" min="1" max="24" step="0.5" value="${esc(String(h))}" style="max-width:120px"></div>
+        <button type="button" class="secondary" id="rvMaxSave">Save</button>
+      </div>`;
+    $("#rvMaxSave").onclick = async () => {
+      const v = parseFloat($("#rvMaxH").value);
+      if (!(v >= 1 && v <= 24)) { toast("Pick a number of hours from 1 to 24.", true); return; }
+      try { await S.saveClockMaxHours(v); state.clockMax = v; toast(`Saved. Clocks now stop by themselves after ${v} hours.`); } catch (e) { fail(e); }
+    };
   }
   async function renderReview() {
     if (!isAdmin()) return;
@@ -1446,6 +1531,7 @@
       <div class="page-head"><div><p class="eyebrow">Admin · download reports and the QuickBooks file</p><h1>Time reports</h1></div></div>
       <div class="card" id="rvUnbilled"><h2 style="margin-top:0">Not billed yet</h2><p class="muted">Checking…</p></div>
       <div class="card hidden" id="rvUnlogged"></div>
+      <div class="card hidden" id="rvClockMax"></div>
       <div class="card">
         <div class="grid4">
           <div class="field"><label for="rvFrom">From</label><input type="date" id="rvFrom" value="${esc(r.from)}"></div>
@@ -1479,6 +1565,7 @@
     const reload = () => { renderReview(); };
     drawUnbilled();
     drawUnlogged();
+    drawClockMax();
     $("#rvFrom").onchange = (e) => { r.from = e.target.value; reload(); };
     $("#rvTo").onchange = (e) => { r.to = e.target.value; reload(); };
     $("#rvPerson").onchange = (e) => { r.userId = e.target.value; reload(); };

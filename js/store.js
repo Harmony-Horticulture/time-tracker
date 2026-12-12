@@ -546,6 +546,7 @@
       },
       async saveClock(row) {
         const patch = { clock_in: row.clock_in, clock_out: row.clock_out || null, note: row.note || null };
+        if (row.auto_closed !== undefined) patch.auto_closed = !!row.auto_closed;
         if (row.id) return check(await sb.from("time_clock").update(patch).eq("id", row.id).select().single());
         return check(await sb.from("time_clock").insert({ ...patch, user_id: row.user_id }).select().single());
       },
@@ -553,6 +554,19 @@
         await check(await sb.from("time_clock").delete().eq("id", id));
       },
       // Clocked time saved as entries (addHours), or set aside as not work time (skipped)
+      // Forgotten clocks (supabase/16_auto_clock_out.sql): stop any of mine running past the limit
+      async closeForgottenClocks() {
+        const { data, error } = await sb.rpc("close_forgotten_clocks");
+        if (error) return 0; // not set up yet: nothing to do
+        return data || 0;
+      },
+      async clockMaxHours() {
+        const { data, error } = await sb.from("clock_settings").select("max_hours").eq("id", 1).maybeSingle();
+        return error || !data ? null : Number(data.max_hours);
+      },
+      async saveClockMaxHours(h) {
+        await check(await sb.from("clock_settings").update({ max_hours: h, updated_at: new Date().toISOString() }).eq("id", 1));
+      },
       async markClockLogged(id, { addHours = 0, skipped } = {}) {
         const cur = check(await sb.from("time_clock").select("logged_hours, skipped").eq("id", id).single());
         const patch = { logged_hours: Math.round((Number(cur.logged_hours || 0) + Number(addHours || 0)) * 100) / 100 };
@@ -1120,7 +1134,25 @@
         let c = row.id && db.clock.find((x) => x.id === row.id);
         if (!c) { c = { id: uid(), user_id: row.user_id || currentId }; db.clock.push(c); }
         Object.assign(c, { clock_in: row.clock_in, clock_out: row.clock_out || null, note: row.note || null });
+        if (row.auto_closed !== undefined) c.auto_closed = !!row.auto_closed;
         save(); return { ...c };
+      },
+      async closeForgottenClocks() {
+        const lim = (await this.clockMaxHours()) * 3600000;
+        let n = 0;
+        (db.clock || []).forEach((c) => {
+          if (!c.clock_out && (isAdmin() || c.user_id === currentId) && Date.now() - Date.parse(c.clock_in) >= lim) {
+            c.clock_out = new Date(Date.parse(c.clock_in) + lim).toISOString(); c.auto_closed = true; n++;
+          }
+        });
+        if (n) save();
+        return n;
+      },
+      async clockMaxHours() {
+        return db.clockMaxHours === undefined ? 12 : db.clockMaxHours;
+      },
+      async saveClockMaxHours(h) {
+        db.clockMaxHours = h; save();
       },
       async deleteClock(id) {
         db.clock = (db.clock || []).filter((x) => x.id !== id); save();
