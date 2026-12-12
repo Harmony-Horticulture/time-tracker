@@ -13,6 +13,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - Sees their day and week with totals, with weekdays that have no time highlighted
 - **My earlier entries** under Today on Log time: opens and closes, shows the last 60 days newest first by day (Show older entries for more), with Edit and Delete
 - Edits or deletes their own entries until they go into a QuickBooks file
+- **Combine same day** (turned on per person under People): a new entry for the same day, client, property and service as one of their entries not yet in a QuickBooks file is added to it instead of saved separately. The hours add up, the descriptions are joined, and the materials are added. If the joined description would be over 500 characters it's saved as its own entry
 - Downloads their own time as a branded Excel file
 - **Clock in / Clock out** at the top of Log time, for everyone: clock in when starting a task or arriving at a property; clocking out fills the hours (nearest quarter hour) and date into the form, and they pick the client, service and description. Punches show on My time
 - **Clocked time not logged yet**: after clocking out a box says the hours aren't logged until the entry is saved. Any clock stretch with hours not saved as a time entry shows a pink reminder at the top of every page (Log it now, or Not work time) and a "not logged" tag in the clock history. Clocked time split between clients keeps the rest filled in after each save. Admins see everyone's on Time reports under Clocked but not logged
@@ -36,7 +37,7 @@ A simple web app for logging billable time and materials, for consultants on the
 - **Duplicate check:** flags receipts with the same photo, the same vendor and receipt/invoice number, the same vendor and amount within 3 days, or the same amount on the same day and card. It also flags billable receipts where materials were logged on a time entry for the same client within a day, so the same purchase isn't billed twice
 - **Receipts reports** (branded Excel): **Reimbursable** (by person, any date range), **Unbilled client costs** (by client), **Likely duplicates** (pairs side by side) and a **Monthly list by card** to check against the card statement. **Settings** holds who gets the emails, which emails, and the company cards
 - **Everyone's mileage:** set the rate per mile (the federal IRS business rate, 72.5¢ for 2026), filter by dates, person and paid or not, see totals per person, download a branded Excel file (summary plus every trip) and **Mark paid**. A paid trip is locked for the person who logged it
-- Invite people and set their role, QuickBooks name and active status
+- Invite people and set their role, QuickBooks name, active status and whether their same-day entries are combined
 - Manage clients (QuickBooks full names, contact name, email, phone, bill and ship addresses, properties, one-off or recurring), vendors (company, contact, email, phone, address, account number, 1099, notes), materials (units, prices, retire), services (QuickBooks Product/Service, who it's for, billable or not), and review new materials people typed in
 - Update clients (with their contact details), vendors and services from QuickBooks export files, and materials from the Materials Price List
 
@@ -72,6 +73,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/10_mileage.sql` | Mileage log: trips, the rate per mile, and paid trips locked |
 | `supabase/11_receipt_splits.sql` | Split receipts between clients, and the note for invoicing |
 | `supabase/13_quickbooks_contacts_and_vendors.sql` | Client email, phone, contact and addresses from QuickBooks, and the Vendors list |
+| `supabase/14_combine_same_day.sql` | The per-person **Combine same day** switch (on for Krista) |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |

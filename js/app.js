@@ -1107,20 +1107,25 @@
     const btn = $("#saveEntry");
     btn.disabled = true;
     try {
-      await S.saveEntry(
-        {
-          id: f.id || "", user_id: f.user_id, client_id: f.client_id, property: f.property, entry_date: f.entry_date,
-          hours: f.hours, service_type_id: f.service_type_id || "", description: f.description.trim(),
-          site_minimum_amount: f.site_minimum_amount, origination: f.origination,
-        },
-        f.materials.filter((m) => m.name).map((m) => ({ ...m, material_id: m.material_id || "", unit_price: m.unit_price == null ? "" : m.unit_price }))
-      );
+      let entry = {
+        id: f.id || "", user_id: f.user_id, client_id: f.client_id, property: f.property, entry_date: f.entry_date,
+        hours: f.hours, service_type_id: f.service_type_id || "", description: f.description.trim(),
+        site_minimum_amount: f.site_minimum_amount, origination: f.origination,
+      };
+      let mats = f.materials.filter((m) => m.name).map((m) => ({ ...m, material_id: m.material_id || "", unit_price: m.unit_price == null ? "" : m.unit_price }));
+      // Combine same day: add to the matching entry from the same day instead of a new one
+      let combined = null;
+      if (!f.id && combinesSameDay(f.user_id || state.me.id)) {
+        combined = await findSameDayEntry(entry);
+        if (combined) ({ entry, mats } = combineInto(combined, entry, mats));
+      }
+      await S.saveEntry(entry, mats);
       const wasEditing = !!f.id;
       let left = 0;
       if (!wasEditing && f.clock_id && f.user_id === state.me.id) {
         try { const c = await S.markClockLogged(f.clock_id, { addHours: f.hours }); left = clockLeft(c); } catch (e) { /* the entry is saved; the reminder may linger */ }
       }
-      toast(wasEditing ? "Changes saved." : left >= 0.25 ? `Entry saved. ${fmtH(left)} hours of your clocked time are still to log.` : "Entry saved.");
+      toast(wasEditing ? "Changes saved." : combined ? `Added to the ${combined.client_name} entry for ${niceDate(entry.entry_date)}: ${fmtH(entry.hours)} hours in all.${left >= 0.25 ? ` ${fmtH(left)} hours of your clocked time are still to log.` : ""}` : left >= 0.25 ? `Entry saved. ${fmtH(left)} hours of your clocked time are still to log.` : "Entry saved.");
       if (wasEditing) { state.form = null; go(state.returnView || "mytime"); }
       else {
         // Keep the date and person so the next entry for the same day is quick
@@ -1135,6 +1140,46 @@
       btn.disabled = false;
       err.textContent = S.friendlyError(e);
     }
+  }
+
+  // ---------- Combine same day (per person, under People) ----------
+  function combinesSameDay(userId) {
+    const p = (state.profiles || []).find((x) => x.id === userId) || (state.me && state.me.id === userId ? state.me : null);
+    return !!(p && p.combine_same_day);
+  }
+  const sameText = (a, b) => (a || "").trim().toLowerCase() === (b || "").trim().toLowerCase();
+  // An entry of theirs from that day, not in a QuickBooks file yet, with the same client, property, service and origination
+  async function findSameDayEntry(e) {
+    const rows = await S.listEntries({ userId: e.user_id || state.me.id, from: e.entry_date, to: e.entry_date, notExported: true });
+    const fits = rows.filter((x) => x.status === "pending" && !x.qb_exported_at && String(x.client_id) === String(e.client_id) &&
+      sameText(x.property, e.property) && String(x.service_type_id || "") === String(e.service_type_id || "") && !!x.origination === !!e.origination);
+    const best = fits.sort((a, b) => (a.created_at < b.created_at ? -1 : 1))[0];
+    if (!best) return null;
+    const desc = joinDescriptions(best.description, e.description);
+    if (desc.length > 500 || best.hours + Number(e.hours) > 24) return null; // too long to join: saved as its own entry
+    return best;
+  }
+  function joinDescriptions(a, b) {
+    a = (a || "").trim(); b = (b || "").trim();
+    if (!b || a.toLowerCase().includes(b.toLowerCase())) return a;
+    if (!a || b.toLowerCase().includes(a.toLowerCase())) return b;
+    return `${a.replace(/[.;,\s]+$/, "")}; ${b}`;
+  }
+  // The existing entry with the new hours, description, site minimum and materials added in
+  function combineInto(old, e, mats) {
+    const minA = old.site_minimum_amount, minB = e.site_minimum_amount === "" || e.site_minimum_amount == null ? null : Number(e.site_minimum_amount);
+    const siteMin = minA == null && minB == null ? "" : Math.max(minA || 0, minB || 0);
+    const all = (old.materials || []).map((m) => ({ name: m.name, quantity: m.quantity, unit: m.unit || "", unit_price: m.unit_price == null ? "" : m.unit_price, material_id: m.material_id || "", is_new: !!m.is_new }));
+    mats.forEach((m) => {
+      const same = all.find((x) => (m.material_id ? String(x.material_id) === String(m.material_id) : !x.material_id && sameText(x.name, m.name)) && sameText(x.unit, m.unit));
+      if (same) same.quantity = Math.round((Number(same.quantity) + Number(m.quantity)) * 100) / 100;
+      else all.push({ ...m });
+    });
+    return {
+      entry: { ...e, id: old.id, property: old.property || e.property, hours: Number(old.hours) + Number(e.hours),
+        description: joinDescriptions(old.description, e.description), site_minimum_amount: siteMin },
+      mats: all,
+    };
   }
 
   async function renderTodayList() {
@@ -1767,17 +1812,18 @@
       <div class="card">
         <h2>Team</h2>
         <div class="table-wrap"><table>
-          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Active</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>QuickBooks name</th><th>Active</th><th title="Combine same-day entries">Combine same day</th><th></th></tr></thead>
           <tbody>${state.profiles.map((p) => `<tr data-id="${esc(p.id)}">
             <td><input class="pName" value="${esc(p.full_name)}" aria-label="Name"></td>
             <td>${esc(p.email)}</td>
             <td><select class="pRole" aria-label="Role" ${p.id === state.me.id ? "disabled" : ""}>${roleOptions(p.role)}</select></td>
             <td><input class="pQB" value="${esc(p.qb_name || "")}" placeholder="e.g. Robbie Stephens" aria-label="QuickBooks name"></td>
             <td><input type="checkbox" class="pActive" ${p.active ? "checked" : ""} ${p.id === state.me.id ? "disabled" : ""} aria-label="Active"></td>
+            <td><input type="checkbox" class="pCombine" ${p.combine_same_day ? "checked" : ""} aria-label="Combine same-day entries"></td>
             <td><button type="button" class="small" data-save>Save</button></td>
           </tr>`).join("")}</tbody>
         </table></div>
-        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays.</p>
+        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays. <b>Combine same day</b> adds a person's new entry to their entry from the same day for the same client, property and service (hours added up, descriptions joined) instead of saving a separate one, until it goes into a QuickBooks file.</p>
       </div>`;
     $("#ivSend").onclick = async () => {
       const full_name = $("#ivName").value.trim(), email = $("#ivEmail").value.trim(), role = $("#ivRole").value;
@@ -1787,10 +1833,12 @@
     $$("[data-save]", el).forEach((b) => (b.onclick = async () => {
       const tr = b.closest("tr");
       const id = tr.dataset.id;
-      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null };
+      const patch = { full_name: $(".pName", tr).value.trim(), qb_name: $(".pQB", tr).value.trim() || null, combine_same_day: $(".pCombine", tr).checked };
       if (id !== state.me.id) { patch.role = $(".pRole", tr).value; patch.active = $(".pActive", tr).checked; }
       try {
         await S.updateProfile(id, patch);
+        const p = state.profiles.find((x) => x.id === id); if (p) Object.assign(p, patch);
+        if (id === state.me.id) Object.assign(state.me, patch);
         toast("Saved.");
       } catch (e) { fail(e); }
     }));
