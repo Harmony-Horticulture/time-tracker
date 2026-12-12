@@ -75,6 +75,7 @@ All Excel files use the official logo, the four brand colors and Montserrat.
 | `supabase/13_quickbooks_contacts_and_vendors.sql` | Client email, phone, contact and addresses from QuickBooks, and the Vendors list |
 | `supabase/14_combine_same_day.sql` | The per-person **Combine same day** switch |
 | `supabase/15_combine_for_everyone.sql` | Turns **Combine same day** on for everyone, and for new people |
+| `supabase/16_auto_clock_out.sql` | Forgotten clocks: a clock left running stops by itself after 12 hours (admins can change it on Time reports), and the person is asked for the real stop time |
 | `supabase/functions/receipt-digest` | The 7 AM morning summary of yesterday's receipts |
 | `supabase/functions/receipt-notify` | Emails each new receipt as it comes in (when turned on) |
 | `harmony_time_tracker.html` | The original prototype, kept for reference |
