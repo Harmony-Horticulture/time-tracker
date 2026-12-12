@@ -1147,12 +1147,15 @@
     const p = (state.profiles || []).find((x) => x.id === userId) || (state.me && state.me.id === userId ? state.me : null);
     return !!(p && p.combine_same_day);
   }
+  const minNum = (v) => (v === "" || v == null || Number(v) === 0 ? 0 : Number(v));
+  const sameMin = (a, b) => minNum(a) === minNum(b);
   const sameText = (a, b) => (a || "").trim().toLowerCase() === (b || "").trim().toLowerCase();
-  // An entry of theirs from that day, not in a QuickBooks file yet, with the same client, property, service and origination
+  // An entry of theirs from that day, not in a QuickBooks file yet, identical in client, property, service, origination and site minimum
   async function findSameDayEntry(e) {
     const rows = await S.listEntries({ userId: e.user_id || state.me.id, from: e.entry_date, to: e.entry_date, notExported: true });
     const fits = rows.filter((x) => x.status === "pending" && !x.qb_exported_at && String(x.client_id) === String(e.client_id) &&
-      sameText(x.property, e.property) && String(x.service_type_id || "") === String(e.service_type_id || "") && !!x.origination === !!e.origination);
+      sameText(x.property, e.property) && String(x.service_type_id || "") === String(e.service_type_id || "") && !!x.origination === !!e.origination &&
+      sameMin(x.site_minimum_amount, e.site_minimum_amount));
     const best = fits.sort((a, b) => (a.created_at < b.created_at ? -1 : 1))[0];
     if (!best) return null;
     const desc = joinDescriptions(best.description, e.description);
@@ -1167,8 +1170,6 @@
   }
   // The existing entry with the new hours, description, site minimum and materials added in
   function combineInto(old, e, mats) {
-    const minA = old.site_minimum_amount, minB = e.site_minimum_amount === "" || e.site_minimum_amount == null ? null : Number(e.site_minimum_amount);
-    const siteMin = minA == null && minB == null ? "" : Math.max(minA || 0, minB || 0);
     const all = (old.materials || []).map((m) => ({ name: m.name, quantity: m.quantity, unit: m.unit || "", unit_price: m.unit_price == null ? "" : m.unit_price, material_id: m.material_id || "", is_new: !!m.is_new }));
     mats.forEach((m) => {
       const same = all.find((x) => (m.material_id ? String(x.material_id) === String(m.material_id) : !x.material_id && sameText(x.name, m.name)) && sameText(x.unit, m.unit));
@@ -1177,7 +1178,7 @@
     });
     return {
       entry: { ...e, id: old.id, property: old.property || e.property, hours: Number(old.hours) + Number(e.hours),
-        description: joinDescriptions(old.description, e.description), site_minimum_amount: siteMin },
+        description: joinDescriptions(old.description, e.description), site_minimum_amount: old.site_minimum_amount == null ? "" : old.site_minimum_amount },
       mats: all,
     };
   }
@@ -1823,7 +1824,7 @@
             <td><button type="button" class="small" data-save>Save</button></td>
           </tr>`).join("")}</tbody>
         </table></div>
-        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays. <b>Combine same day</b> adds a person's new entry to their entry from the same day for the same client, property and service (hours added up, descriptions joined) instead of saving a separate one, until it goes into a QuickBooks file.</p>
+        <p class="hint">QuickBooks name is the name used in your QuickBooks Product/Service, for example "Consulting Time:Horticultural Consulting; Site Inspection <b>Robbie Stephens</b>". Turn off Active when someone leaves; their past time stays. <b>Combine same day</b> (on for everyone unless you untick it) adds a person's new entry to their entry from the same day with the same client, property, service, origination and site minimum (hours added up, descriptions joined) instead of saving a separate one, until it goes into a QuickBooks file.</p>
       </div>`;
     $("#ivSend").onclick = async () => {
       const full_name = $("#ivName").value.trim(), email = $("#ivEmail").value.trim(), role = $("#ivRole").value;

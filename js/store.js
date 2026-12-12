@@ -577,10 +577,10 @@
       const base = window.HH_DEMO_DATA || { clients: [], materials: [] };
       const people = [
         { id: "u-krista", email: "krista@example.com", full_name: "Krista", role: "admin", qb_name: "Krista", active: true, clock_on: true, combine_same_day: true },
-        { id: "u-kasey", email: "kasey@example.com", full_name: "Kasey Harman", role: "admin", qb_name: "Kasey Harman", active: true },
-        { id: "u-robbie", email: "robbie@example.com", full_name: "Robbie Stephens", role: "consultant", qb_name: "Robbie Stephens", active: true },
-        { id: "u-kristen", email: "kristen@example.com", full_name: "Kristen Battafarano", role: "consultant", qb_name: "Kristen Battafarano", active: false },
-        { id: "u-stephanie", email: "stephanie@example.com", full_name: "Stephanie Lara", role: "technician", qb_name: "Stephanie Lara", active: true },
+        { id: "u-kasey", email: "kasey@example.com", full_name: "Kasey Harman", role: "admin", qb_name: "Kasey Harman", active: true, combine_same_day: true },
+        { id: "u-robbie", email: "robbie@example.com", full_name: "Robbie Stephens", role: "consultant", qb_name: "Robbie Stephens", active: true, combine_same_day: true },
+        { id: "u-kristen", email: "kristen@example.com", full_name: "Kristen Battafarano", role: "consultant", qb_name: "Kristen Battafarano", active: false, combine_same_day: true },
+        { id: "u-stephanie", email: "stephanie@example.com", full_name: "Stephanie Lara", role: "technician", qb_name: "Stephanie Lara", active: true, combine_same_day: true },
       ];
       const serviceTypes = (base.serviceTypes || []).map((x) => ({ ...x }));
       const svc = (name) => { const f = serviceTypes.find((x) => x.name === name); return f ? f.id : null; };
@@ -816,7 +816,7 @@
         email = email.trim().toLowerCase();
         if (db.people.some((p) => p.email === email)) throw new Error("That person already has an account.");
         // In demo mode the invite is accepted right away so you can try signing in as them.
-        db.people.push({ id: uid(), email, full_name, role, qb_name: full_name, active: true });
+        db.people.push({ id: uid(), email, full_name, role, qb_name: full_name, active: true, combine_same_day: true });
         save();
       },
       async updateProfile(id, patch) {
