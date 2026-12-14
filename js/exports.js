@@ -379,7 +379,9 @@
     });
     return { ready: ready.map((r) => r.e), held };
   }
-  async function exportQuickBooks(entries, { from, to }) {
+  const RC_PAID_SHORT = { card: "company card", personal: "paid personally", account: "invoice" };
+  const receiptText = (r) => `${r.vendor} $${Number(r.amount).toFixed(2)} on ${fmtDate(r.purchase_date).toLocaleDateString()}, ${r.paid_with === "card" ? r.card_name || "company card" : RC_PAID_SHORT[r.paid_with] || r.paid_with || ""}`;
+  async function exportQuickBooks(entries, { from, to, receipts }) {
     const { ready, held } = quickBooksCheck(entries);
     const list = ready.slice().sort((a, b) => (a.client_qb_name || a.client_name).localeCompare(b.client_qb_name || b.client_name) || byDateAsc(a, b));
     const wb = new ExcelJS.Workbook();
@@ -391,14 +393,47 @@
       { header: "Description", key: "description", width: 50 },
       { header: "Qty", key: "qty", width: 8 },
       { header: "Customer", key: "customer", width: 30 },
+      // Who and Reimbursable sit to the right of the QuickBooks columns, so the import can skip them
+      { header: "Person", key: "person", width: 20 },
+      { header: "Reimbursable", key: "reimb", width: 28 },
     ];
     ws.getRow(1).font = { bold: true };
-    list.forEach((e) => ws.addRow({ item: qbItem(e), description: e.description, qty: e.hours, customer: e.client_qb_name || e.client_name }));
-    list.forEach((e) => e.materials.forEach((m) => ws.addRow({ item: m.name, description: `Materials · ${e.entry_date}`, qty: m.quantity, customer: e.client_qb_name || e.client_name })));
+    const reimb = (window.ReceiptMatch && window.ReceiptMatch.materialReimbursable(list, receipts || [])) || {};
+    const matInfo = (e, m, i) => reimb[m.id != null ? m.id : e.id + ":" + i] || { receipts: [], reimbursable: "" };
+    list.forEach((e) => ws.addRow({ item: qbItem(e), description: e.description, qty: e.hours, customer: e.client_qb_name || e.client_name, person: e.person_name }));
+    list.forEach((e) => e.materials.forEach((m, i) => ws.addRow({ item: m.name, description: `Materials · ${e.entry_date}`, qty: m.quantity, customer: e.client_qb_name || e.client_name, person: e.person_name, reimb: matInfo(e, m, i).reimbursable })));
 
     await brandedSheet(wb, used, {
       name: "Details", title: "QuickBooks export details", subtitle: rangeText(from, to),
       columns: entryColumns(true), rows: list.map(entryRow), totals: { date: "Total", hours: sumHours(list) },
+    });
+    const mats = [];
+    list.forEach((e) => e.materials.forEach((m, i) => {
+      const info = matInfo(e, m, i);
+      mats.push({
+        date: fmtDate(e.entry_date), person: e.person_name, client: e.client_qb_name || e.client_name, material: m.name,
+        qty: m.quantity, unit: m.unit || "", price: m.unit_price, amount: m.unit_price == null ? null : Math.round(m.unit_price * m.quantity * 100) / 100,
+        from: !m.is_new && m.material_id ? "Price list (stock)" : "New, bought for this job",
+        receipt: info.receipts.map(receiptText).join("; "), reimb: info.reimbursable,
+      });
+    }));
+    await brandedSheet(wb, used, {
+      name: "Materials", title: "Materials: who used what", subtitle: rangeText(from, to),
+      emptyText: "No materials in this range.",
+      columns: [
+        { header: "Date", key: "date", width: 12, numFmt: DATE },
+        { header: "Person", key: "person", width: 18 },
+        { header: "Client", key: "client", width: 24, wrap: true },
+        { header: "Material", key: "material", width: 30, wrap: true },
+        { header: "Qty", key: "qty", width: 7, align: "right" },
+        { header: "Unit", key: "unit", width: 8 },
+        { header: "Price each", key: "price", width: 11, numFmt: MONEY, align: "right" },
+        { header: "Amount", key: "amount", width: 11, numFmt: MONEY, align: "right" },
+        { header: "Where from", key: "from", width: 20, wrap: true },
+        { header: "Receipt sent in (same person, client, within 3 days)", key: "receipt", width: 36, wrap: true },
+        { header: "Reimbursable", key: "reimb", width: 20, wrap: true },
+      ],
+      rows: mats,
     });
     if (held.length) {
       await brandedSheet(wb, used, {
