@@ -1686,7 +1686,7 @@
     const r = state.review;
     modal(`
       <h2>QuickBooks file</h2>
-      <p class="small muted">All billable time and materials, in the same columns as your QuickBooks bill sheet (Product/Service, Description, Qty, Customer). Entries already in a QuickBooks file are left out so nothing is billed twice.</p>
+      <p class="small muted">All billable time and materials, in the same columns as your QuickBooks bill sheet (Product/Service, Description, Qty, Customer), with who logged each line and whether materials are reimbursable. The Materials tab shows who used what and any receipt they sent in. Entries already in a QuickBooks file are left out so nothing is billed twice.</p>
       <div class="grid2">
         <div class="field"><label for="qbFrom">From</label><input type="date" id="qbFrom" value="${esc(r.from)}"></div>
         <div class="field"><label for="qbTo">To</label><input type="date" id="qbTo" value="${esc(r.to)}"></div>
@@ -1701,7 +1701,9 @@
         const again = $("#qbAgain", m).checked;
         try {
           const rows = await S.listEntries({ from, to, notExported: !again });
-          const { sent, held } = await Exports.exportQuickBooks(rows, { from, to });
+          // Receipts a few days either side, to tell which materials are owed back to the person
+          const receipts = await S.listReceipts({ from: from ? addDays(from, -3) : "", to: to ? addDays(to, 3) : "" }).catch(() => []);
+          const { sent, held } = await Exports.exportQuickBooks(rows, { from, to, receipts });
           const fresh = sent.filter((e) => !e.qb_exported_at);
           if (fresh.length) { await S.markExported(fresh.map((e) => e.id)); state.unbilled = null; }
           close();

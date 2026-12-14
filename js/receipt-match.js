@@ -131,7 +131,33 @@
     return out;
   }
 
-  const api = { vendorKey, sameVendor, compare, matchesFor, findDuplicates, materialOverlaps };
+  // For the QuickBooks file: for each material on a time entry, the receipts
+  // the same person sent in for the same client within 3 days, and whether
+  // that material is owed back to them. Materials from the price list come
+  // out of company stock; anything else needs a receipt to tell.
+  function materialReimbursable(entries, receipts) {
+    const live = (receipts || []).filter((r) => r.status !== "duplicate" && r.client_id);
+    const out = {};
+    (entries || []).forEach((e) => (e.materials || []).forEach((m, i) => {
+      const near = live.filter((r) => r.user_id === e.user_id && Number(r.client_id) === Number(e.client_id) && r.purchase_date && daysApart(r.purchase_date, e.entry_date) <= 3);
+      // "Bulbs (Home Depot receipt)" goes with the Home Depot receipt, not a nursery one the same day
+      const nameKey = vendorKey(m.name);
+      const named = near.filter((r) => { const v = vendorKey(r.vendor); return v.length >= 4 && nameKey.includes(v.slice(0, Math.min(v.length, 8))); });
+      const found = named.length ? named : near;
+      const sure = named.length > 0;
+      let reimbursable;
+      if (found.some((r) => r.reimbursable)) {
+        const owed = found.filter((r) => r.reimbursable);
+        reimbursable = (owed.every((r) => r.reimbursed_at) ? "Yes, already paid back" : "Yes") + (sure ? "" : " (check receipt)");
+      } else if (found.length) reimbursable = sure ? "No, company card" : "Probably not, company card (check receipt)";
+      else if (!m.is_new && m.material_id) reimbursable = "No, company stock";
+      else reimbursable = "Not sure, no receipt sent in";
+      out[(m.id != null ? m.id : e.id + ":" + i)] = { receipts: found, reimbursable };
+    }));
+    return out;
+  }
+
+  const api = { vendorKey, sameVendor, compare, matchesFor, findDuplicates, materialOverlaps, materialReimbursable };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ReceiptMatch = api;
 })(typeof window !== "undefined" ? window : this);
