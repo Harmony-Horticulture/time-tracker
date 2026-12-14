@@ -57,6 +57,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--leaf); outl
 textarea { min-height: 96px; resize: vertical; }
 input[type="checkbox"] { width: auto; }
 .field { margin-bottom: 16px; position: relative; }
+[hidden] { display: none !important; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 12px; }
 .check { display: inline-flex; align-items: center; gap: 8px; font-weight: 500; margin-right: 18px; }

@@ -648,9 +648,11 @@
           <div class="hint"><span id="descCount">${f.description.length}</span>/500</div>
         </div>
         <div class="field">
-          <div class="grid2" style="margin-bottom:10px"><div><label for="fSiteMinAmt">Site minimum ($)</label>
-            <input id="fSiteMinAmt" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Leave blank if none" value="${esc(f.site_minimum_amount)}"></div></div>
-          <label class="check"><input type="checkbox" id="fOrig" ${f.origination ? "checked" : ""}> Origination (new work I brought in)</label>
+          ${(() => { const minOn = f.site_min_on != null ? f.site_min_on : f.site_minimum_amount !== "" && f.site_minimum_amount != null; return `
+          <label class="check" style="margin-bottom:8px"><input type="checkbox" id="fSiteMinOn" ${minOn ? "checked" : ""}> Was there a site visit minimum?</label>
+          <div class="grid2" id="siteMinBox" style="margin-bottom:10px;margin-left:26px"${minOn ? "" : " hidden"}><div><label for="fSiteMinAmt">Site minimum amount ($)</label>
+            <input id="fSiteMinAmt" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00" value="${esc(f.site_minimum_amount)}"></div></div>`; })()}
+          <label class="check"><input type="checkbox" id="fOrig" ${f.origination ? "checked" : ""}> Is this origination work? <span class="muted small" style="font-weight:400">(new work I brought in)</span></label>
         </div>
         <div class="field">
           <label>Materials <span class="muted small" style="font-weight:400">(optional)</span></label>
@@ -706,6 +708,14 @@
     const desc = $("#fDesc");
     desc.oninput = () => { $("#descCount").textContent = desc.value.length; };
     if (hasMic) setupDictation($("#micBtn"), desc);
+
+    // Site minimum: the amount box shows only when the box is ticked
+    $("#fSiteMinOn").onchange = () => {
+      const on = $("#fSiteMinOn").checked;
+      f.site_min_on = on;
+      $("#siteMinBox").hidden = !on;
+      if (on) $("#fSiteMinAmt").focus();
+    };
 
     // Materials
     renderMaterialRows();
@@ -1130,7 +1140,8 @@
     f.hours = isNaN(h) ? 0 : h;
     if ($("#fService")) f.service_type_id = $("#fService").value;
     f.description = $("#fDesc").value;
-    f.site_minimum_amount = $("#fSiteMinAmt").value.trim();
+    f.site_min_on = $("#fSiteMinOn").checked;
+    f.site_minimum_amount = f.site_min_on ? $("#fSiteMinAmt").value.trim() : "";
     f.origination = $("#fOrig").checked;
     f.materials = $$(".mat-row").map((row) => {
       const name = $(".mat-name", row).value.trim();
@@ -1159,7 +1170,8 @@
     if (!f.description.trim()) problems.push("Add a description.");
     if (f.materials.some((m) => m.name && !(m.quantity > 0))) problems.push("Each material needs a quantity.");
     if (f.materials.some((m) => m.name && m.is_new && !m.unit)) problems.push("Pick a unit (tbsp, cup, oz…) for each new material.");
-    if (f.site_minimum_amount !== "" && !(Number(f.site_minimum_amount) >= 0)) problems.push("Site minimum must be a dollar amount.");
+    if (f.site_min_on && f.site_minimum_amount === "") problems.push("Enter the site minimum amount, or untick the site visit minimum box.");
+    else if (f.site_minimum_amount !== "" && !(Number(f.site_minimum_amount) >= 0)) problems.push("Site minimum must be a dollar amount.");
     if (problems.length) { err.textContent = problems.join(" "); return; }
 
     // TT-06: warn for future dates or more than 7 days back
